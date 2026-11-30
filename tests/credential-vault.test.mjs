@@ -2,14 +2,29 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { runInNewContext } from 'node:vm';
 import { spawnSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   ACTIVE_TARGET,
   ACTIVE_USERNAME,
+  SECRET_SERVICE,
+  SSH_VAULT_SERVICE,
+  VAULT_SERVICE,
   buildMacKeychainReadScript,
   buildMacKeychainWriteScript,
   createCredentialVault,
+  deleteSecret,
   extractCredentialEmail,
-  vaultTargetFor
+  extractCredentialMeta,
+  extractCredentialRefreshHash,
+  readSecret,
+  secretTargetFor,
+  sshHostScope,
+  sshVaultTargetFor,
+  vaultTargetFor,
+  writeSecret
 } from '../lib/credential-vault.mjs';
 
 test('vaultTargetFor validates account IDs and rejects invalid or injection-like names', () => {
@@ -197,13 +212,31 @@ test('Windows PowerShell WIN32_SCRIPT compiles Add-Type and extracts id_token_em
   });
   const wslEnvelope = JSON.stringify({
     v: 1,
-    token: Buffer.from(JSON.stringify({ id_token_email: 'Beta@Example.com' }), 'utf8').toString('base64'),
+    token: Buffer.from(JSON.stringify({ id_token_email: 'Beta@Example.com', token: { refresh_token: 'rt-beta-123' } }), 'utf8').toString('base64'),
     scope: null
   });
+  const goKeyringSingle = `go-keyring-base64:${Buffer.from(JSON.stringify({
+    id_token_email: 'Mac@Example.com',
+    token: { refresh_token: 'rt-mac-001' }
+  }), 'utf8').toString('base64')}`;
+  const goKeyringDouble = `go-keyring-base64:${Buffer.from(goKeyringSingle, 'utf8').toString('base64')}`;
+  const goKeyringTriple = `go-keyring-base64:${Buffer.from(goKeyringDouble, 'utf8').toString('base64')}`;
+  const escapedDecoyPayload = JSON.stringify({
+    note: '"id_token_email":"fake@example.com","refresh_token":"rt-fake"',
+    id_token_email: 'Escaped@Example.com',
+    token: { refresh_token: 'rt-escaped-1' }
+  });
+  const expectedRfA = createHash('sha256').update('rt-a').digest('hex').slice(0, 12);
+  const expectedRfBeta = createHash('sha256').update('rt-beta-123').digest('hex').slice(0, 12);
+  const expectedRfMac = createHash('sha256').update('rt-mac-001').digest('hex').slice(0, 12);
+  const expectedRfEscaped = createHash('sha256').update('rt-escaped-1').digest('hex').slice(0, 12);
   const verifyScript = [
     addTypeBlock,
-    '$cases = @($env:AGY_TEST_C1, $env:AGY_TEST_C2, $env:AGY_TEST_C3, $env:AGY_TEST_C4)',
-    '$out = foreach ($c in $cases) { [AgyWinCred]::ExtractEmail([System.Text.Encoding]::UTF8.GetBytes($c)) }',
+    '$cases = @($env:AGY_TEST_C1, $env:AGY_TEST_C2, $env:AGY_TEST_C3, $env:AGY_TEST_C4, $env:AGY_TEST_C5, $env:AGY_TEST_C6, $env:AGY_TEST_C7, $env:AGY_TEST_C8, $env:AGY_TEST_C9)',
+    '$out = foreach ($c in $cases) {',
+    '  $b = [System.Text.Encoding]::UTF8.GetBytes($c)',
+    '  ([AgyWinCred]::ExtractEmail($b)) + ":" + ([AgyWinCred]::ExtractRefreshHash($b))',
+    '}',
     'Write-Output ($out -join "|")'
   ].join('\n');
   const res = spawnSync(
@@ -218,13 +251,155 @@ test('Windows PowerShell WIN32_SCRIPT compiles Add-Type and extracts id_token_em
         AGY_TEST_C1: directPayload,
         AGY_TEST_C2: decoyPayload,
         AGY_TEST_C3: wslEnvelope,
-        AGY_TEST_C4: 'opaque-non-json-token'
+        AGY_TEST_C4: 'opaque-non-json-token',
+        AGY_TEST_C5: goKeyringSingle,
+        AGY_TEST_C6: goKeyringDouble,
+        AGY_TEST_C7: goKeyringTriple,
+        AGY_TEST_C8: 'go-keyring-base64:!!!not-base64!!!',
+        AGY_TEST_C9: escapedDecoyPayload
       }
     }
   );
   assert.equal(res.status, 0, res.stderr || res.error?.message || 'powershell failed');
   const line = String(res.stdout || '').trim().split(/\r?\n/).filter(Boolean).at(-1) || '';
-  assert.equal(line, 'alpha@example.com|real@example.com|beta@example.com|');
+  assert.equal(
+    line,
+    `alpha@example.com:${expectedRfA}|real@example.com:|beta@example.com:${expectedRfBeta}|:|mac@example.com:${expectedRfMac}|mac@example.com:${expectedRfMac}|:|:|escaped@example.com:${expectedRfEscaped}`
+  );
+});
+
+test('PR #102: credential vault fails closed on unextractable email, invalid expectedEmail, and expectedHash mismatch across backends', () => {
+  const raw = JSON.stringify({ id_token_email: 'Test@example.invalid', token: { refresh_token: 'rt-1' } });
+  const wrap = text => 'go-keyring-base64:' + Buffer.from(text).toString('base64');
+  let macSecret = wrap(raw);
+  const macWrites = [];
+  const macVault = createCredentialVault({
+    platform: 'darwin',
+    runSpawn(cmd, args, opts) {
+      if (cmd === '/usr/bin/osascript') return { status: 1 };
+      if (args.includes('-w')) return { status: 0, stdout: Buffer.from(macSecret + '\n') };
+      macWrites.push(opts.input);
+      return { status: 0 };
+    }
+  });
+  const okHash = macVault.inspectActive().hash;
+  assert.equal(macVault.saveActiveTo('acct-test', { expectedEmail: 'test@example.invalid', expectedHash: okHash }).ok, true);
+  assert.equal(macWrites.length, 1);
+  // expectedHash mismatch blocks write
+  const staleHashRes = macVault.saveActiveTo('acct-test', { expectedEmail: 'test@example.invalid', expectedHash: '000000000000' });
+  assert.equal(staleHashRes.ok, false);
+  assert.match(staleHashRes.error, /changed/);
+  // Invalid expectedEmail fails closed before reading
+  assert.equal(macVault.saveActiveTo('acct-test', { expectedEmail: 'not-an-email' }).ok, false);
+  // Opaque / malformed / missing-email / over-nested secrets MUST fail closed with mismatch: true
+  for (const bad of [wrap(raw) + '!', wrap('opaque'), wrap(JSON.stringify({})), wrap(wrap(wrap(raw)))]) {
+    macSecret = bad;
+    assert.equal(macVault.inspectActive().email, undefined);
+    const res = macVault.restoreToActive('acct-test', { expectedEmail: 'test@example.invalid' });
+    assert.equal(res.ok, false);
+    assert.equal(res.mismatch, true);
+    assert.equal(res.actualEmail, '');
+  }
+  assert.equal(macWrites.length, 1);
+
+  // Linux: opaque token fails closed when expectedEmail is specified
+  const linuxOps = [];
+  const linuxVault = createCredentialVault({
+    platform: 'linux',
+    wsl: false,
+    runSpawn(_cmd, args) {
+      linuxOps.push(args[0]);
+      if (args[0] === 'lookup') return { status: 0, stdout: Buffer.from('opaque-token') };
+      return { status: 0, stdout: '' };
+    }
+  });
+  const linuxBlocked = linuxVault.saveActiveTo('acct-test', { expectedEmail: 'test@example.invalid' });
+  assert.equal(linuxBlocked.ok, false);
+  assert.equal(linuxBlocked.mismatch, true);
+  assert.equal(linuxBlocked.actualEmail, '');
+  assert.equal(linuxOps.includes('store'), false);
+
+  // Windows: forwards AGY_CRED_EXPECTED_HASH and fails closed on empty actualEmail mismatch JSON
+  const winEnvs = [];
+  const winVault = createCredentialVault({
+    platform: 'win32',
+    runSpawn(_cmd, _args, opts) {
+      winEnvs.push(opts.env);
+      return {
+        status: 1,
+        stdout: '{"ok":false,"mismatch":true,"actualEmail":"","expectedEmail":"test@example.invalid","error":"credential email mismatch"}\n',
+        stderr: ''
+      };
+    }
+  });
+  const winBlocked = winVault.restoreToActive('acct-test', { expectedEmail: 'test@example.invalid', expectedHash: 'AABBCCDDEEFF' });
+  assert.equal(winBlocked.ok, false);
+  assert.equal(winBlocked.mismatch, true);
+  assert.equal(winBlocked.actualEmail, '');
+  assert.equal(winEnvs[0].AGY_CRED_EXPECTED_HASH, 'AABBCCDDEEFF');
+});
+
+test('extractCredentialMeta unwraps go-keyring-base64: with depth <= 2, computes refreshHash, and blocks mismatched macOS writes (Issues #95 & #97)', () => {
+  const rawJson = JSON.stringify({
+    id_token_email: 'MacUser@Example.com',
+    token: { access_token: 'at-1', refresh_token: '  rt-mac-secret-1  ' }
+  });
+  const topLevelRtJson = JSON.stringify({
+    id_token_email: 'Top@Example.com',
+    refresh_token: 'rt-top-secret'
+  });
+  const expectedRfMac = createHash('sha256').update('rt-mac-secret-1').digest('hex').slice(0, 12);
+  const expectedRfTop = createHash('sha256').update('rt-top-secret').digest('hex').slice(0, 12);
+
+  const wrapped1 = `go-keyring-base64:${Buffer.from(rawJson, 'utf8').toString('base64')}`;
+  const wrapped2 = `go-keyring-base64:${Buffer.from(wrapped1, 'utf8').toString('base64')}`;
+  const wrapped3 = `go-keyring-base64:${Buffer.from(wrapped2, 'utf8').toString('base64')}`;
+
+  assert.equal(extractCredentialEmail(wrapped1), 'macuser@example.com');
+  assert.equal(extractCredentialRefreshHash(wrapped1), expectedRfMac);
+  assert.deepEqual(extractCredentialMeta(wrapped1), { email: 'macuser@example.com', refreshHash: expectedRfMac });
+  assert.deepEqual(extractCredentialMeta(Buffer.from(wrapped2, 'utf8')), { email: 'macuser@example.com', refreshHash: expectedRfMac });
+  assert.deepEqual(extractCredentialMeta(topLevelRtJson), { email: 'top@example.com', refreshHash: expectedRfTop });
+  // Depth > 2 and malformed payloads fail closed cleanly
+  assert.deepEqual(extractCredentialMeta(wrapped3), { email: '', refreshHash: '' });
+  assert.deepEqual(extractCredentialMeta('go-keyring-base64:'), { email: '', refreshHash: '' });
+  assert.deepEqual(extractCredentialMeta('go-keyring-base64:!!!invalid!!!'), { email: '', refreshHash: '' });
+  assert.deepEqual(extractCredentialMeta(`go-keyring-base64:${Buffer.from('not-json', 'utf8').toString('base64')}`), { email: '', refreshHash: '' });
+
+  // macOS vault inspectActive, inspectSaved, saveActiveTo, and restoreToActive unwrap go-keyring-base64:
+  const ops = [];
+  const macVault = createCredentialVault({
+    platform: 'darwin',
+    runSpawn(_cmd, args) {
+      ops.push(args[0]);
+      if (args.includes('-w')) return { status: 0, stdout: Buffer.from(wrapped1 + '\n', 'utf8') };
+      return { status: 0, stdout: '' };
+    }
+  });
+  const act = macVault.inspectActive();
+  assert.equal(act.exists, true);
+  assert.equal(act.email, 'macuser@example.com');
+  assert.equal(act.refreshHash, expectedRfMac);
+  const saved = macVault.inspectSaved('acct-mac');
+  assert.equal(saved.email, 'macuser@example.com');
+  assert.equal(saved.refreshHash, expectedRfMac);
+
+  const blockedSave = macVault.saveActiveTo('acct-other', { expectedEmail: 'other@example.com' });
+  assert.equal(blockedSave.ok, false);
+  assert.equal(blockedSave.mismatch, true);
+  assert.equal(blockedSave.actualEmail, 'macuser@example.com');
+  assert.equal(ops.includes('-i'), false);
+
+  const blockedRestore = macVault.restoreToActive('acct-other', { expectedEmail: 'other@example.com' });
+  assert.equal(blockedRestore.ok, false);
+  assert.equal(blockedRestore.mismatch, true);
+  assert.equal(ops.includes('-i'), false);
+
+  const okSave = macVault.saveActiveTo('acct-mac', { expectedEmail: 'macuser@example.com' });
+  assert.equal(okSave.ok, true);
+  assert.equal(okSave.email, 'macuser@example.com');
+  assert.equal(okSave.refreshHash, expectedRfMac);
+  assert.equal(ops.includes('-i'), true);
 });
 
 test('macOS credential vault keeps secrets out of argv across small, medium (2.6KB), and >4KB OAuth payloads and round-trips cleanly (Issue #75)', () => {
@@ -476,3 +651,412 @@ if (process.platform === 'darwin') {
     }
   });
 }
+
+test('secretTargetFor generates deterministic SHA-256 keys under SECRET_SERVICE isolated from account OAuth slots', () => {
+  assert.equal(SECRET_SERVICE, 'agy-powertools-secret');
+  const expectedOpenAi = `agy-powertools-secret:${createHash('sha256').update('ai:openai', 'utf8').digest('hex').slice(0, 32)}`;
+  assert.equal(secretTargetFor('ai:openai'), expectedOpenAi);
+  assert.equal(secretTargetFor('  ai:openai  '), expectedOpenAi);
+  assert.notEqual(secretTargetFor('ai:openai'), secretTargetFor('ai:anthropic'));
+  assert.equal(
+    secretTargetFor('ai:openai', { wslDistro: 'Ubuntu-24.04' }),
+    `agy-powertools-secret:wsl:Ubuntu-24.04:${createHash('sha256').update('ai:openai', 'utf8').digest('hex').slice(0, 32)}`
+  );
+
+  // Even hostile scope keys matching account targets stay strictly isolated under SECRET_SERVICE
+  const hostileActive = secretTargetFor(ACTIVE_TARGET);
+  const hostileAcct = secretTargetFor(vaultTargetFor('acct-1'));
+  assert.ok(hostileActive.startsWith(`${SECRET_SERVICE}:`));
+  assert.notEqual(hostileActive, ACTIVE_TARGET);
+  assert.ok(hostileAcct.startsWith(`${SECRET_SERVICE}:`));
+  assert.notEqual(hostileAcct, vaultTargetFor('acct-1'));
+
+  for (const bad of ['', '   ', null, undefined, 123, 'bad\nkey', 'bad\0key', 'x'.repeat(257)]) {
+    assert.throws(() => secretTargetFor(bad), /凭据标识/);
+  }
+});
+
+test('writeSecret, readSecret, and deleteSecret round-trip across Windows, WSL2, macOS, and Linux without leaking secrets in argv or touching account OAuth slots', () => {
+  // 1. Windows Credential Manager + isolation from account OAuth slots
+  const winStore = new Map([[ACTIVE_TARGET, Buffer.from('{"id_token_email":"oauth@example.com"}').toString('base64')]]);
+  const winCalls = [];
+  const winOpts = {
+    platform: 'win32',
+    runSpawn(cmd, args, opts) {
+      winCalls.push({ cmd, args, env: opts.env, input: opts.input });
+      const op = opts.env.AGY_CRED_OP;
+      if (op === 'write') {
+        winStore.set(opts.env.AGY_CRED_DST, opts.input);
+        return { status: 0, stdout: '{"ok":true,"bytes":16,"hash":"112233445566"}\n', stderr: '' };
+      }
+      if (op === 'read') {
+        const val = winStore.get(opts.env.AGY_CRED_SRC);
+        return {
+          status: 0,
+          stdout: JSON.stringify(val ? { ok: true, exists: true, bytes: 16, hash: '112233445566', data: val } : { ok: true, exists: false, hash: '', data: '' }) + '\n',
+          stderr: ''
+        };
+      }
+      if (op === 'remove') {
+        winStore.delete(opts.env.AGY_CRED_SRC);
+        return { status: 0, stdout: '{"ok":true}\n', stderr: '' };
+      }
+      if (op === 'has' || op === 'inspect') {
+        const val = winStore.get(opts.env.AGY_CRED_SRC);
+        return { status: 0, stdout: JSON.stringify({ ok: true, exists: Boolean(val), hash: val ? 'AABBCCDDEEFF' : '' }) + '\n', stderr: '' };
+      }
+      return { status: 1, stdout: '', stderr: 'unexpected' };
+    }
+  };
+  assert.deepEqual(readSecret('ai:openai', winOpts), { ok: true, exists: false, value: '', available: true, reason: '' });
+  assert.deepEqual(writeSecret('ai:openai', 'sk-win-secret-999', winOpts), { ok: true, available: true, reason: '' });
+  assert.equal(winCalls.at(-1).args.join(' ').includes('sk-win-secret-999'), false);
+  assert.equal(winCalls.at(-1).env.AGY_CRED_DST, secretTargetFor('ai:openai'));
+  assert.deepEqual(readSecret('ai:openai', winOpts), { ok: true, exists: true, value: 'sk-win-secret-999', available: true, reason: '' });
+  assert.deepEqual(deleteSecret('ai:openai', winOpts), { ok: true, available: true, reason: '' });
+  assert.deepEqual(readSecret('ai:openai', winOpts), { ok: true, exists: false, value: '', available: true, reason: '' });
+  // Account OAuth slot remained completely untouched
+  assert.equal(winStore.has(ACTIVE_TARGET), true);
+  assert.equal(createCredentialVault(winOpts).has(ACTIVE_TARGET), true);
+
+  // 2. WSL2 hybrid Win32 CredMan
+  const wslStore = new Map();
+  const wslOpts = {
+    platform: 'linux',
+    wsl: true,
+    env: { WSL_DISTRO_NAME: 'Ubuntu-24.04' },
+    runSpawn(_cmd, _args, opts) {
+      const op = opts.env.AGY_CRED_OP;
+      assert.ok(opts.env.WSLENV.includes('AGY_CRED_OP'));
+      if (op === 'write') {
+        wslStore.set(opts.env.AGY_CRED_DST, opts.input);
+        return { status: 0, stdout: '{"ok":true,"bytes":12,"hash":"AABBCCDDEEFF"}\n', stderr: '' };
+      }
+      if (op === 'read') {
+        const val = wslStore.get(opts.env.AGY_CRED_SRC);
+        return { status: 0, stdout: JSON.stringify({ ok: true, exists: Boolean(val), data: val || '' }) + '\n', stderr: '' };
+      }
+      if (op === 'remove') {
+        wslStore.delete(opts.env.AGY_CRED_SRC);
+        return { status: 0, stdout: '{"ok":true}\n', stderr: '' };
+      }
+      return { status: 1, stdout: '', stderr: 'unexpected' };
+    }
+  };
+  assert.equal(writeSecret('translate:azure', 'az-wsl-key', wslOpts).ok, true);
+  assert.equal(wslStore.has(secretTargetFor('translate:azure', { wslDistro: 'Ubuntu-24.04' })), true);
+  assert.equal(readSecret('translate:azure', wslOpts).value, 'az-wsl-key');
+  assert.equal(deleteSecret('translate:azure', wslOpts).ok, true);
+  assert.equal(readSecret('translate:azure', wslOpts).value, '');
+
+  // 3. macOS Keychain (distinct service = SECRET_SERVICE, never touches VAULT_SERVICE)
+  const macStore = new Map([[`${VAULT_SERVICE}\0acct-1`, 'oauth-account-token']]);
+  const macCalls = [];
+  const macOpts = {
+    platform: 'darwin',
+    runSpawn(cmd, args, opts) {
+      macCalls.push({ cmd, args, input: opts?.input });
+      if (cmd === '/usr/bin/security' && args[0] === 'find-generic-password') {
+        const svc = args[args.indexOf('-s') + 1];
+        const acct = args[args.indexOf('-a') + 1];
+        const val = macStore.get(`${svc}\0${acct}`);
+        if (val == null) return { status: 44, stdout: '', stderr: 'not found' };
+        return { status: 0, stdout: Buffer.from(val + '\n', 'utf8') };
+      }
+      if (cmd === '/usr/bin/security' && args[0] === '-i') {
+        const line = String(opts?.input || '');
+        const hexM = line.match(/^add-generic-password -U -s ("[^"]+") -a ("[^"]+") -X ([0-9a-f]+)\n$/i);
+        assert.ok(hexM, 'expected -X hex write for short secret');
+        macStore.set(`${JSON.parse(hexM[1])}\0${JSON.parse(hexM[2])}`, Buffer.from(hexM[3], 'hex').toString('utf8'));
+        return { status: 0, stdout: '' };
+      }
+      if (cmd === '/usr/bin/security' && args[0] === 'delete-generic-password') {
+        const svc = args[args.indexOf('-s') + 1];
+        const acct = args[args.indexOf('-a') + 1];
+        macStore.delete(`${svc}\0${acct}`);
+        return { status: 0, stdout: '' };
+      }
+      return { status: 1, stdout: '', stderr: 'unexpected' };
+    }
+  };
+  assert.equal(writeSecret('ai:gemini', 'AIza-mac-key', macOpts).ok, true);
+  assert.equal(macCalls.at(-1).args.join(' ').includes('AIza-mac-key'), false);
+  const macKeyHash = secretTargetFor('ai:gemini').slice(`${SECRET_SERVICE}:`.length);
+  assert.equal(macStore.get(`${SECRET_SERVICE}\0${macKeyHash}`), 'AIza-mac-key');
+  assert.equal(readSecret('ai:gemini', macOpts).value, 'AIza-mac-key');
+  assert.equal(deleteSecret('ai:gemini', macOpts).ok, true);
+  assert.equal(readSecret('ai:gemini', macOpts).value, '');
+  assert.equal(macStore.get(`${VAULT_SERVICE}\0acct-1`), 'oauth-account-token');
+
+  // 4. Linux secret-tool (requires desktop keyring env, passes secret via stdin, uses SECRET_SERVICE)
+  const linuxStore = new Map([[`${VAULT_SERVICE}\0acct-1`, 'linux-oauth-token']]);
+  const linuxCalls = [];
+  const linuxOpts = {
+    platform: 'linux',
+    wsl: false,
+    env: { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus' },
+    runSpawn(cmd, args, opts) {
+      linuxCalls.push({ cmd, args, input: opts?.input ? Buffer.from(opts.input).toString('utf8') : '' });
+      const svc = args[args.indexOf('service') + 1];
+      const acct = args[args.indexOf('username') + 1];
+      if (args[0] === 'store') {
+        linuxStore.set(`${svc}\0${acct}`, Buffer.from(opts.input).toString('utf8'));
+        return { status: 0, stdout: '' };
+      }
+      if (args[0] === 'lookup') {
+        const val = linuxStore.get(`${svc}\0${acct}`);
+        if (val == null) return { status: 1, stdout: '', stderr: '' };
+        return { status: 0, stdout: Buffer.from(val, 'utf8') };
+      }
+      if (args[0] === 'clear') {
+        linuxStore.delete(`${svc}\0${acct}`);
+        return { status: 0, stdout: '' };
+      }
+      return { status: 1, stdout: '', stderr: 'unexpected' };
+    }
+  };
+  assert.equal(writeSecret('ai:anthropic', 'sk-ant-linux-1', linuxOpts).ok, true);
+  assert.equal(linuxCalls.at(-1).args.includes('sk-ant-linux-1'), false);
+  assert.equal(linuxCalls.at(-1).args[linuxCalls.at(-1).args.indexOf('service') + 1], SECRET_SERVICE);
+  assert.equal(readSecret('ai:anthropic', linuxOpts).value, 'sk-ant-linux-1');
+  assert.equal(deleteSecret('ai:anthropic', linuxOpts).ok, true);
+  assert.equal(readSecret('ai:anthropic', linuxOpts).value, '');
+  assert.equal(linuxStore.get(`${VAULT_SERVICE}\0acct-1`), 'linux-oauth-token');
+});
+
+test('generic secret vault fails closed with vault-unavailable across OS backends and never writes plaintext files to disk', () => {
+  const scratchHome = mkdtempSync(join(tmpdir(), 'agy-secret-failclosed-'));
+  try {
+    // 1. Unsupported platform
+    const unsupWrite = writeSecret('ai:openai', 'sk-never-disk', { platform: 'freebsd', home: scratchHome });
+    assert.equal(unsupWrite.ok, false);
+    assert.equal(unsupWrite.available, false);
+    assert.equal(unsupWrite.reason, 'vault-unavailable');
+    const unsupRead = readSecret('ai:openai', { platform: 'freebsd', home: scratchHome });
+    assert.equal(unsupRead.ok, false);
+    assert.equal(unsupRead.available, false);
+    assert.equal(unsupRead.reason, 'vault-unavailable');
+    assert.equal(unsupRead.value, '');
+
+    // 2. Headless Linux without D-Bus / DISPLAY / WAYLAND_DISPLAY
+    let spawnCalled = false;
+    const headlessOpts = {
+      platform: 'linux',
+      wsl: false,
+      home: scratchHome,
+      env: {},
+      runSpawn() { spawnCalled = true; return { status: 0 }; }
+    };
+    const headlessWrite = writeSecret('ai:openai', 'sk-never-disk', headlessOpts);
+    assert.equal(headlessWrite.ok, false);
+    assert.equal(headlessWrite.available, false);
+    assert.equal(headlessWrite.reason, 'vault-unavailable');
+    assert.equal(spawnCalled, false);
+
+    // 3. Linux without secret-tool (ENOENT)
+    const noToolOpts = {
+      platform: 'linux',
+      wsl: false,
+      home: scratchHome,
+      env: { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus' },
+      runSpawn: () => ({ status: null, error: Object.assign(new Error('spawn secret-tool ENOENT'), { code: 'ENOENT' }) })
+    };
+    assert.equal(writeSecret('ai:openai', 'sk-never-disk', noToolOpts).reason, 'vault-unavailable');
+    assert.equal(readSecret('ai:openai', noToolOpts).reason, 'vault-unavailable');
+    assert.equal(deleteSecret('ai:openai', noToolOpts).reason, 'vault-unavailable');
+
+    // 4. macOS locked keychain (-25308 / interaction not allowed)
+    const lockedMacOpts = {
+      platform: 'darwin',
+      home: scratchHome,
+      runSpawn: () => ({ status: 36, stdout: '', stderr: 'security: SecKeychainItemCopyContent: User interaction is not allowed. (-25308)' })
+    };
+    const macWrite = writeSecret('ai:openai', 'sk-never-disk', lockedMacOpts);
+    assert.equal(macWrite.ok, false);
+    assert.equal(macWrite.available, false);
+    assert.equal(macWrite.reason, 'vault-unavailable');
+    const macRead = readSecret('ai:openai', lockedMacOpts);
+    assert.equal(macRead.ok, false);
+    assert.equal(macRead.available, false);
+    assert.equal(macRead.reason, 'vault-unavailable');
+
+    // 5. Windows / WSL2 with powershell.exe unavailable (ENOENT)
+    const noPsOpts = {
+      platform: 'win32',
+      home: scratchHome,
+      runSpawn: () => ({ status: null, stdout: '', stderr: '', error: Object.assign(new Error('spawn powershell.exe ENOENT'), { code: 'ENOENT' }) })
+    };
+    assert.equal(writeSecret('ai:openai', 'sk-never-disk', noPsOpts).reason, 'vault-unavailable');
+    assert.equal(readSecret('ai:openai', noPsOpts).reason, 'vault-unavailable');
+    assert.equal(deleteSecret('ai:openai', noPsOpts).reason, 'vault-unavailable');
+
+    // 6. Validation errors (empty secret, invalid scope)
+    const validOpts = { platform: 'win32', runSpawn: () => ({ status: 0, stdout: '{"ok":true}\n', stderr: '' }) };
+    assert.equal(writeSecret('ai:openai', '', validOpts).reason, 'invalid-value');
+    assert.equal(readSecret('', validOpts).reason, 'invalid-scope');
+    assert.equal(deleteSecret('bad\nscope', validOpts).reason, 'invalid-scope');
+
+    // 7. Zero plaintext files created on disk in home directory!
+    assert.deepEqual(readdirSync(scratchHome), []);
+  } finally {
+    rmSync(scratchHome, { recursive: true, force: true });
+  }
+});
+
+test('sshHostScope and sshVaultTargetFor isolate hosts without collisions and reject unsafe inputs', () => {
+  const routes = ['', 'one.conf', 'two.conf'].map(configFile => ({ host: 'dev', configFile }));
+  assert.equal(new Set(routes.map(route => sshVaultTargetFor(route, 'acct-1'))).size, 3);
+  assert.notEqual(sshVaultTargetFor(routes[1], 'acct-1'), sshVaultTargetFor('dev', 'acct-1'));
+  const s1 = sshHostScope('myserver');
+  const s2 = sshHostScope('alice@host-1');
+  const s3 = sshHostScope('alice_host-1');
+  assert.match(s1, /^myserver-[a-f0-9]{8}$/);
+  assert.notEqual(s2, s3);
+  assert.equal(sshVaultTargetFor('myserver', 'acct-1'), `agy-powertools:ssh:${s1}:account:acct-1`);
+  assert.equal(sshVaultTargetFor('myserver', 'acct-1', { wslDistro: 'Ubuntu' }), `agy-powertools:wsl:Ubuntu:ssh:${s1}:account:acct-1`);
+
+  for (const badHost of ['', '  ', '-oProxyCommand=calc', 'host;id', 'host\nwhoami']) {
+    assert.throws(() => sshHostScope(badHost), /SSH/);
+  }
+  assert.throws(() => sshVaultTargetFor('myserver', '../bad'), /账号标识/);
+});
+
+test('large SSH envelopes round-trip through Windows DPAPI, WSL and Linux with shared email/hash validation', t => {
+  const tokenPayload = JSON.stringify({
+    auth_method: 'oauth',
+    email: 'RemoteA@Example.com',
+    token: { access_token: 'ya29.ssh-secret-a'.repeat(150), refresh_token: '1//ssh-refresh-a' }
+  });
+  const envelope = JSON.stringify({
+    v: 1,
+    token: Buffer.from(tokenPayload, 'utf8').toString('base64'),
+    scope: Buffer.from('scope-a', 'utf8').toString('base64')
+  });
+
+  assert.ok(Buffer.byteLength(envelope) > 2560);
+  const sshEnvelopeDir = mkdtempSync(join(tmpdir(), 'agy-ssh-vault-'));
+  t.after(() => rmSync(sshEnvelopeDir, { recursive: true, force: true }));
+  const winSlots = new Map();
+  const protectedData = new Map();
+  let decryptions = 0;
+  let failDelete = false;
+  const powershell = (_cmd, args, opts) => {
+    const op = opts.env.AGY_CRED_OP;
+    const src = opts.env.AGY_CRED_SRC;
+    if (op === 'protect-envelope') {
+      assert.match(args.at(-1), /DataProtectionScope\]::CurrentUser/);
+      assert.ok(!args.at(-1).includes('ya29.ssh-secret-a'));
+      const data = Buffer.from(randomUUID(), 'utf8').toString('base64');
+      protectedData.set(data, { src, plaintext: opts.input });
+      return { status: 0, stdout: JSON.stringify({ ok: true, data }) };
+    }
+    if (op === 'unprotect-envelope') {
+      decryptions++;
+      const entry = protectedData.get(opts.input);
+      assert.equal(entry.src, src);
+      return { status: 0, stdout: JSON.stringify({ ok: true, data: entry.plaintext }) };
+    }
+    if (op === 'read') {
+      const buf = winSlots.get(src);
+      return { status: 0, stdout: JSON.stringify({ ok: true, exists: Boolean(buf), data: buf?.toString('base64') }) };
+    }
+    assert.equal(op, 'remove');
+    if (failDelete) return { status: 1, stdout: JSON.stringify({ ok: false, error: 'locked' }) };
+    winSlots.delete(src);
+    return { status: 0, stdout: '{"ok":true}' };
+  };
+  const winVault = createCredentialVault({
+    platform: 'win32',
+    sshEnvelopeDir,
+    runSpawn: powershell
+  });
+  const target = winVault.sshTargetFor('myserver', 'acct-remote-1');
+  assert.ok(target.startsWith('agy-powertools:ssh:'));
+
+  const badEmailWrite = winVault.writeTargetEnvelope(target, envelope, { expectedEmail: 'other@example.com' });
+  assert.equal(badEmailWrite.ok, false);
+  assert.equal(badEmailWrite.mismatch, true);
+  assert.deepEqual(readdirSync(sshEnvelopeDir), []);
+
+  const legacyToken = Buffer.from(JSON.stringify({ id_token_email: 'remotea@example.com' })).toString('base64');
+  const legacyEnvelope = JSON.stringify({ v: 1, token: legacyToken, scope: null });
+  winSlots.set(target, Buffer.from(legacyEnvelope));
+  assert.equal(winVault.readTargetEnvelope(target).envelope, legacyEnvelope);
+
+  const okWrite = winVault.writeTargetEnvelope(target, envelope, { expectedEmail: 'remotea@example.com' });
+  assert.equal(okWrite.ok, true);
+  assert.equal(okWrite.email, 'remotea@example.com');
+  assert.match(okWrite.hash, /^[A-F0-9]{12}$/);
+  assert.match(okWrite.refreshHash, /^[a-f0-9]{12}$/);
+  assert.equal(winVault.inspect(target).hash, okWrite.hash);
+  const beforeHas = decryptions;
+  assert.equal(winVault.has(target), true);
+  assert.equal(decryptions, beforeHas);
+  const [protectedFile] = readdirSync(sshEnvelopeDir);
+  const ciphertext = readFileSync(join(sshEnvelopeDir, protectedFile));
+  assert.equal(protectedData.get(ciphertext.toString('base64')).src, target);
+  assert.ok(!ciphertext.includes(Buffer.from(envelope)));
+
+  const badHashRead = winVault.readTargetEnvelope(target, { expectedEmail: 'remotea@example.com', expectedHash: '000000000000' });
+  assert.equal(badHashRead.ok, false);
+
+  const okRead = winVault.readTargetEnvelope(target, { expectedEmail: 'remotea@example.com', expectedHash: okWrite.hash });
+  assert.equal(okRead.ok, true);
+  assert.equal(okRead.exists, true);
+  assert.equal(okRead.envelope, envelope);
+  assert.equal(okRead.email, 'remotea@example.com');
+
+  failDelete = true;
+  assert.equal(winVault.remove(target).ok, false);
+  assert.deepEqual(readdirSync(sshEnvelopeDir), []);
+  failDelete = false;
+  assert.equal(winVault.remove(target).ok, true);
+  assert.equal(winVault.readTargetEnvelope(target).exists, false);
+  assert.deepEqual(readdirSync(sshEnvelopeDir), []);
+
+  const wslVault = createCredentialVault({
+    platform: 'linux', wsl: true, wslDistro: 'Ubuntu', sshEnvelopeDir, runSpawn: powershell
+  });
+  const wslTarget = wslVault.sshTargetFor('myserver', 'acct-remote-1');
+  assert.equal(wslVault.writeTargetEnvelope(wslTarget, envelope, { expectedEmail: 'remotea@example.com' }).ok, true);
+  assert.equal(wslVault.readTargetEnvelope(wslTarget).envelope, envelope);
+  assert.equal(winVault.readTargetEnvelope(target).exists, false);
+
+  // 2. Linux secret-tool uses SSH_VAULT_SERVICE isolated from local VAULT_SERVICE
+  const linuxStore = new Map();
+  const linuxCalls = [];
+  const linuxVault = createCredentialVault({
+    platform: 'linux',
+    wsl: false,
+    env: { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus' },
+    runSpawn(_cmd, args, opts) {
+      linuxCalls.push({ args, hasSecretInArgv: args.some(a => String(a).includes('ya29.ssh-secret-a')) });
+      const svc = args[args.indexOf('service') + 1];
+      const user = args[args.indexOf('username') + 1];
+      const key = `${svc}\0${user}`;
+      if (args[0] === 'store') {
+        linuxStore.set(key, Buffer.from(opts.input));
+        return { status: 0, stdout: '', stderr: '' };
+      }
+      if (args[0] === 'lookup') {
+        const val = linuxStore.get(key);
+        return val ? { status: 0, stdout: val, stderr: '' } : { status: 1, stdout: '', stderr: '' };
+      }
+      if (args[0] === 'clear') {
+        linuxStore.delete(key);
+        return { status: 0, stdout: '', stderr: '' };
+      }
+      return { status: 0, stdout: '', stderr: '' };
+    }
+  });
+  const linuxTarget = linuxVault.sshTargetFor('myserver', 'acct-remote-1');
+  const lw = linuxVault.writeTargetEnvelope(linuxTarget, envelope, { expectedEmail: 'remotea@example.com' });
+  assert.equal(lw.ok, true);
+  assert.ok([...linuxStore.keys()][0].startsWith(`${SSH_VAULT_SERVICE}\0`));
+  assert.equal(linuxCalls.every(c => !c.hasSecretInArgv), true);
+  const li = linuxVault.inspect(linuxTarget);
+  assert.equal(li.exists, true);
+  assert.equal(li.email, 'remotea@example.com');
+  assert.equal(li.hash, lw.hash);
+  assert.equal(linuxVault.readTargetEnvelope(linuxTarget, { expectedEmail: 'remotea@example.com' }).envelope, envelope);
+});
