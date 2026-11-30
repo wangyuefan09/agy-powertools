@@ -1,3 +1,5 @@
+> **本地统计定制版（2026-11-27）**：默认阻断插件主动额度查询与账号登录刷新，保留 Token、请求明细、缓存和速度统计。多账号、额度显示和内置更新在本地统计模式下禁用。详见 [本地统计版说明](docs/LOCAL_STATS.md)。
+
 <div align="center">
   <img src="assets/logo.svg" width="72" height="72" alt="Agy Powertools Logo" />
   <h1>Agy Powertools</h1>

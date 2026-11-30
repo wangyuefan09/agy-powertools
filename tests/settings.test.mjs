@@ -22,6 +22,8 @@ test('settings persist, merge safely, and reject unknown options without changin
   try {
     const store = createSettingsStore(directory);
     assert.deepEqual(store.get(), DEFAULT_SETTINGS);
+    // Legacy feature tests explicitly opt out of the customized local-only default.
+    store.set({ localStatsOnly: false });
     store.set({ customFont: '  Maple Mono NF CN  ' });
     assert.equal(createSettingsStore(directory).get().customFont, 'Maple Mono NF CN');
     for (const weight of [300,400,500,600,700,0]) {
@@ -132,8 +134,8 @@ test('settings persist, merge safely, and reject unknown options without changin
     assert.equal(store.get().sidebarHideNativeSpinner, false);
     assert.equal(store.get().sidebarRunningGroup, true);
     store.set({ sidebarRunningBeam: false, sidebarRunningBeamPalette: 'sync', sidebarHideNativeSpinner: true, sidebarRunningGroup: false });
-    assert.equal(DEFAULT_SETTINGS.overviewRange, 'weeklyQuota');
-    assert.equal(store.get().overviewRange, 'weeklyQuota');
+    assert.equal(DEFAULT_SETTINGS.overviewRange, 'today');
+    assert.equal(store.get().overviewRange, 'today');
     store.set({ overviewRange: '24h' }); assert.equal(store.get().overviewRange, '24h');
     store.set({ overviewRange: 'today' }); assert.equal(store.get().overviewRange, 'today');
     store.set({ overviewRange: 'weeklyQuota' }); assert.equal(store.get().overviewRange, 'weeklyQuota');
@@ -342,6 +344,7 @@ test('native-host settings.export and settings.import RPCs strip proxy credentia
   try {
     const store = createSettingsStore(dataDir);
     store.set({
+      localStatsOnly: false,
       enabled: true,
       multiAccount: true,
       autoSwitchAccount: true,

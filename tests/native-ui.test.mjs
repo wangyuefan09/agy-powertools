@@ -28,12 +28,55 @@ function page(ready = false) {
   const context = vm.createContext({
     document, location: { pathname: '/' }, AbortController,
     React: { createElement() { return {}; } }, ReactDOM: { createRoot() { throw new Error('No DOM roots expected'); } }, HC() {},
+    __agyDefaultSettings: { localStatsOnly: false },
     __agyNativeAdapter: { wrap() {} },
     MutationObserver: class { observe() {} disconnect() {} },
     setInterval: () => 1, clearInterval() {}, setTimeout: () => 1, clearTimeout() {}
   });
   return { context, document, nodes, callbacks, node };
 }
+
+test('local statistics default never touches quota service during startup, polling, turn completion or dashboard refresh', async () => {
+  const p = page(true);
+  p.context.__agyDefaultSettings = {};
+  p.context.location.pathname = '/c/local-conv';
+  const intervals = [];
+  let now = 1_800_000_000_000;
+  p.context.Date = class extends Date { static now() { return now; } };
+  p.context.setInterval = (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; };
+  let running = true, serviceAccesses = 0, env;
+  p.context.__agyNativeAdapter.installPage = () => true;
+  p.context.__agyNativeAdapter.executionState = () => ({ conversationId: 'local-conv', status: running ? 2 : 1 });
+  p.context.__agyNativeAdapter.service = () => { serviceAccesses++; throw new Error('quota service must not be accessed'); };
+  p.context.__agyPanels = value => { env = value; return { dispose() {} }; };
+  const hostRequests = [];
+  p.context.__agyPowertoolsHost = raw => {
+    const req = JSON.parse(raw);
+    hostRequests.push(req.method);
+    queueMicrotask(() => p.context.__agyPowertoolsReceive(req.id,
+      req.method === 'settings.get' ? { enabled: true } :
+      req.method === 'state' ? { conversationId: 'local-conv', contextWindow: { usedTokens: 2400 }, telemetry: { totalTokens: 5200 }, requests: [], turns: [] } :
+      req.method === 'dashboard' ? { requests: [{ id: 'local-request', inputTokens: 500, outputTokens: 100 }] } : {}));
+  };
+  vm.runInContext(source, p.context);
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  await flush();
+  assert.equal(p.context.__agyPowertools.settings.localStatsOnly, true);
+  const poll = intervals.find(item => item.ms === 2000).fn;
+  now += 180000; poll(); await flush();
+  running = false; now += 180000; poll(); await flush();
+  await env.loadDashboard(false);
+  await env.loadDashboard(true);
+  // Simulate legacy/imported UI flags: the central guard still blocks quota access.
+  await env.change({ multiAccount: true, overviewQuota: true, composerQuotaHalo: true });
+  await env.loadDashboard(true);
+  await env.refreshAccountQuotas();
+  assert.equal(serviceAccesses, 0);
+  assert.equal(hostRequests.includes('quota.observe'), false);
+  assert.ok(hostRequests.includes('state'));
+  assert.equal(p.context.__agyPowertools.dashboard.requests[0].inputTokens, 500);
+  p.context.__agyPowertools.dispose();
+});
 
 test('new-document injection waits for head and body and initializes exactly once', () => {
   const p = page();
@@ -1888,7 +1931,7 @@ test('auto-switch waits for background running tabs and interactive banner suppo
     React: { createElement: () => null, Fragment: 'fragment', useSyncExternalStore: (_, g) => g() },
     ReactDOM: { createRoot: () => ({ render() {}, unmount() {} }) },
     HC: () => null,
-    __agyInitialSettings: { enabled: true, multiAccount: true, autoSwitchAccount: true },
+    __agyInitialSettings: { localStatsOnly: false, enabled: true, multiAccount: true, autoSwitchAccount: true },
     __agyNativeAdapter: {
       wrap: el => el,
       executionState: () => ({ conversationId: 'active-conv', status: 1 }),
@@ -1904,7 +1947,7 @@ test('auto-switch waits for background running tabs and interactive banner suppo
     },
     __agyPowertoolsHost: raw => {
       const msg = JSON.parse(raw);
-      if (msg.method === 'settings.get') ctx.__agyPowertoolsReceive(msg.id, { enabled: true, multiAccount: true, autoSwitchAccount: true });
+      if (msg.method === 'settings.get') ctx.__agyPowertoolsReceive(msg.id, { localStatsOnly: false, enabled: true, multiAccount: true, autoSwitchAccount: true });
       else if (msg.method === 'accounts.list' || msg.method === 'accounts.syncActive') {
         ctx.__agyPowertoolsReceive(msg.id, { activeId: 'acct-a', accounts: [{ id: 'acct-a', email: 'a@example.com' }, candA, candB] });
       } else if (msg.method === 'accounts.autoSwitchCandidate') {
@@ -2037,7 +2080,7 @@ test('native-ui auto-switch resets switchingInProgress when relaunching is false
     ReactDOM: { createRoot: () => ({ render() {}, unmount() {} }) },
     HC: () => null,
     __agyPanels: env => { capturedEnv = env; return { dispose() {} }; },
-    __agyInitialSettings: { enabled: true, multiAccount: true, autoSwitchAccount: true },
+    __agyInitialSettings: { localStatsOnly: false, enabled: true, multiAccount: true, autoSwitchAccount: true },
     __agyNativeAdapter: {
       wrap: el => el,
       installPage: () => true,
@@ -2054,7 +2097,7 @@ test('native-ui auto-switch resets switchingInProgress when relaunching is false
     },
     __agyPowertoolsHost: raw => {
       const msg = JSON.parse(raw);
-      if (msg.method === 'settings.get') ctx.__agyPowertoolsReceive(msg.id, { enabled: true, multiAccount: true, autoSwitchAccount: true });
+      if (msg.method === 'settings.get') ctx.__agyPowertoolsReceive(msg.id, { localStatsOnly: false, enabled: true, multiAccount: true, autoSwitchAccount: true });
       else if (msg.method === 'accounts.list' || msg.method === 'accounts.syncActive') {
         ctx.__agyPowertoolsReceive(msg.id, { activeId: 'acct-a', accounts: [{ id: 'acct-a', email: 'a@example.com' }, candA] });
       } else if (msg.method === 'accounts.autoSwitchCandidate') {
@@ -3793,5 +3836,39 @@ test('composerRingSig gates contextWindow and speedStats fields on their respect
   await env.refreshState();
   assert.equal(renderCount, afterToggle);
 
+  p.context.__agyPowertools.dispose();
+});
+
+test('panel and host language settings load independent packs and apply only the host locale to native UI', async () => {
+  const p = page(true);
+  let env, stored = { language: 'fr', hostLanguage: 'en', enabled: true, localStatsOnly: true };
+  const applied = [], packs = [];
+  p.context.__agyInitialSettings = { ...stored };
+  p.context.__agyLocalization = { apply: language => applied.push(language), dispose() {} };
+  p.context.__agyPanels = value => { env = value; return { dispose() {} }; };
+  p.context.__agyNativeAdapter.installPage = () => true;
+  p.context.__agyPowertoolsHost = raw => {
+    const req = JSON.parse(raw);
+    if (req.method === 'settings.set') stored = { ...stored, ...req.settings };
+    if (req.method === 'i18n.pack') packs.push(req.language);
+    const reply = req.method.startsWith('settings.') ? { ...stored } :
+      req.method === 'i18n.pack' ? { pack: { lang: req.language, entries: {}, uiEntries: {}, patterns: [] }, custom: [[req.language, req.language]] } : {};
+    queueMicrotask(() => p.context.__agyPowertoolsReceive(req.id, reply));
+  };
+  vm.runInContext(source, p.context);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(p.context.__agyPowertools.settings.language, 'fr');
+  assert.equal(applied.at(-1), 'en');
+  await env.change({ hostLanguage: 'ja' });
+  assert.equal(p.context.__agyPowertools.settings.language, 'fr');
+  assert.equal(p.context.__agyLocalePack.lang, 'fr');
+  assert.equal(p.context.__agyHostLocalePack.lang, 'ja');
+  assert.equal(applied.at(-1), 'ja');
+  await env.change({ language: 'de' });
+  assert.equal(p.context.__agyPowertools.settings.hostLanguage, 'ja');
+  assert.equal(p.context.__agyLocalePack.lang, 'de');
+  assert.equal(p.context.__agyHostLocalePack.lang, 'ja');
+  assert.equal(applied.at(-1), 'ja');
+  assert.deepEqual(packs, ['fr', 'ja', 'de']);
   p.context.__agyPowertools.dispose();
 });

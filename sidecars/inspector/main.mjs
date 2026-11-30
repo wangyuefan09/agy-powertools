@@ -124,7 +124,10 @@ if (isDirectRun) {
     },
     onSetSettings: patch => settings.set(patch),
     onCheckUpdate: () => checkForUpdates({ currentVersion: version }),
-    onInstallUpdate: ({ version: expectedVersion } = {}) => startUpdate({ currentVersion: version, expectedVersion }),
+    onInstallUpdate: ({ version: expectedVersion } = {}) => {
+      if (settings.get().localStatsOnly) throw new Error('本地统计模式请通过已审核的本地安装包更新');
+      return startUpdate({ currentVersion: version, expectedVersion });
+    },
     onUpdateStatus: () => updateStatus(undefined, version)
   }).catch(() => async () => {});
   const close = await serveRuntime({ directory: join(paths.data, 'runtime'), version, stop, health: stop.health });

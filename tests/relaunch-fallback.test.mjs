@@ -422,6 +422,7 @@ test('native-ui resets switchingInProgress on manualRestartRequired across switc
     React: { createElement: () => null, Fragment: 'fragment', useSyncExternalStore: (_, g) => g() },
     ReactDOM: { createRoot: () => ({ render() {}, unmount() {} }) },
     HC: () => null,
+    __agyDefaultSettings: { localStatsOnly: false },
     __agyPanels: env => { capturedEnv = env; return { dispose() {} }; },
     __agyInitialSettings: { enabled: true, multiAccount: true, autoSwitchAccount: false, proxyEnabled: true, proxyUrl: 'http://127.0.0.1:7897', language: 'zh-CN' },
     __agyNativeAdapter: {
