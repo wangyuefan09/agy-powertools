@@ -3,9 +3,12 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { createHash } from 'node:crypto';
 import vm from 'node:vm';
 import {
+  resolveCurrentAccount,
   quotaGroupMeta,
+  resolveModelQuotaGroup,
   accountBucketStatus,
   summarizeAccountQuota,
   formatRelativeTime,
@@ -18,9 +21,8 @@ import { createAccountsStore } from '../lib/accounts.mjs';
 import { createQuotaTracker } from '../lib/quota.mjs';
 import { toZhTw } from '../lib/zh-tw.mjs';
 
-function createFakeVault(initial = {}) {
+function createFakeVault(initial = {}, hashOf = v => `H_${String(v)}`) {
   const slots = new Map(Object.entries(initial));
-  const hashOf = v => `H_${String(v)}`;
   return {
     supported: true,
     slots,
@@ -248,6 +250,74 @@ test('quota tracker isolates cycle samples by accountKey without cross-account b
   }
 });
 
+test('QuickPopover portals the risk, add-account and switch-account dialogs and keeps the popover open', () => {
+  const body = {};
+  const effects = [];
+  const keyListeners = new Set();
+  const window = {
+    addEventListener(type, listener) { if (type === 'keydown') keyListeners.add(listener); },
+    removeEventListener(type, listener) { if (type === 'keydown') keyListeners.delete(listener); }
+  };
+  const Popover = props => ({ type: 'div', props, children: props.children });
+  const ui = createPanelHarness({
+    activeId: 'first',
+    accounts: [{ id: 'first', email: 'first@example.com', groups: [] }, { id: 'second', email: 'second@example.com', groups: [] }]
+  }, { multiAccount: false }, {
+    document: { body, createElement: () => ({ dataset: {}, remove() {} }), head: { append() {} }, querySelector: () => null },
+    window,
+    Popover,
+    NativeModal: () => { throw new Error('Native modal stacking should not control the body portal'); },
+    ReactDOM: { createPortal: (node, target) => ({ type: 'portal', props: { target }, children: [node] }) },
+    useEffect: (fn, deps) => {
+      if (deps?.[0] === true && (String(fn).includes('activeModalCount') || String(fn).includes('stopImmediatePropagation'))) effects.push(fn);
+    }
+  });
+  const render = () => ui.renderQuickPopover();
+  const popover = () => ui.findAll(render(), n => n.type === Popover)[0];
+  popover().props.onOpenChange(true);
+  ui.find(render(), 'agy-quick-tab-settings').props.onClick();
+  ui.find(render(), 'agy-settings-cat-accounts').props.onClick();
+
+  const checkPortal = id => {
+    effects.length = 0;
+    const portal = ui.findAll(render(), n => n.type === 'portal').find(n => ui.find(n, id));
+    assert.ok(portal, id);
+    assert.equal(portal.props.target, body);
+    assert.equal(portal.children[0].props.style.zIndex, 2147483647);
+    assert.equal(portal.children[0].props['data-agy-modal-root'], '');
+    return { backdrop: portal.children[0], cleanup: effects.splice(0).map(fn => fn()) };
+  };
+  const closeFromBackdrop = ({ backdrop, cleanup }) => {
+    backdrop.props.onMouseDown({ target: {}, currentTarget: backdrop });
+    const target = { closest: () => null };
+    let cancelled = false;
+    popover().props.onOpenChange(false, { event: { target }, cancel: () => { cancelled = true; } });
+    assert.equal(cancelled, true);
+    backdrop.props.onMouseDown({ target: backdrop, currentTarget: backdrop });
+    cleanup.forEach(fn => fn?.());
+  };
+
+  ui.find(render(), 'agy-setting-multiAccount').props.onCheckedChange(true);
+  const risk = checkPortal('agy-multi-account-risk-dialog');
+  ui.find(risk.backdrop, 'agy-multi-account-risk-confirm').props.onClick();
+  risk.cleanup.forEach(fn => fn?.());
+  assert.equal(ui.find(render(), 'agy-multi-account-risk-dialog'), null);
+
+  ui.find(render(), 'agy-quick-tab-quota').props.onClick();
+  ui.find(render(), 'agy-add-account').props.onClick();
+  closeFromBackdrop(checkPortal('agy-add-account-dialog'));
+  assert.equal(ui.find(render(), 'agy-add-account-dialog'), null);
+
+  ui.find(render(), 'agy-switch-account-second').props.onClick();
+  const switching = checkPortal('agy-account-switch-dialog');
+  let escapeStopped = false;
+  for (const listener of keyListeners) listener({ key: 'Escape', preventDefault() {}, stopImmediatePropagation() { escapeStopped = true; } });
+  switching.cleanup.forEach(fn => fn?.());
+  assert.equal(escapeStopped, true);
+  assert.equal(ui.find(render(), 'agy-account-switch-dialog'), null);
+  assert.ok(ui.find(render(), 'agy-quick-popover'));
+});
+
 function createPanelHarness(accountsData, opts = {}, hooks = {}) {
   const componentStates = new Map();
   let activeComponent = 'default';
@@ -259,6 +329,10 @@ function createPanelHarness(accountsData, opts = {}, hooks = {}) {
     createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
     Fragment: 'fragment',
     useId: () => 'tip-1',
+    useRef: initial => {
+      if (!componentStates.has(activeComponent)) componentStates.set(activeComponent, []);
+      return componentStates.get(activeComponent)[hookIdx++] ??= { current: initial };
+    },
     useState: init => {
       if (!componentStates.has(activeComponent)) componentStates.set(activeComponent, []);
       const states = componentStates.get(activeComponent);
@@ -276,6 +350,8 @@ function createPanelHarness(accountsData, opts = {}, hooks = {}) {
   const panelsCode = readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8');
   const context = vm.createContext({
     React,
+    ReactDOM: hooks.ReactDOM,
+    Wz: hooks.NativeModal,
     Intl,
     URL,
     __agyToZhTw: toZhTw,
@@ -305,9 +381,9 @@ function createPanelHarness(accountsData, opts = {}, hooks = {}) {
     mT: 'select-menu',
     nT: 'select-item'
   });
-  vm.runInContext(`(() => { ${dashboardCode}\n${helperCode}\nglobalThis.__agyDashboard = { modelIdentity, timestampToMs, resolveWeeklyQuotaWindow, dateRange, summarizeRequests, subscriptionIdentity, distributionModels, summarizeDevices, distributionDevices, projectIdentity, summarizeProjects, distributionProjects }; globalThis.__agyAccounts = { quotaGroupMeta, accountBucketStatus, summarizeAccountQuota, formatRelativeTime, formatResetCountdown, formatCompactCountdown, accountInitials, selectAutoSwitchCandidate }; })();`, context);
+  vm.runInContext(`(() => { ${dashboardCode}\n${helperCode}\nglobalThis.__agyDashboard = { modelIdentity, timestampToMs, resolveWeeklyQuotaWindow, dateRange, summarizeRequests, subscriptionIdentity, distributionModels, summarizeDevices, distributionDevices, projectIdentity, summarizeProjects, distributionProjects }; globalThis.__agyAccounts = { resolveCurrentAccount, quotaGroupMeta, resolveModelQuotaGroup, accountBucketStatus, summarizeAccountQuota, formatRelativeTime, formatResetCountdown, formatCompactCountdown, accountInitials, selectAutoSwitchCandidate }; })();`, context);
   vm.runInContext(panelsCode, context);
-  const currentOpts = { enabled: true, language: 'zh-CN', overviewRange: 'weeklyQuota', titlebarQuickPanel: true, multiAccount: true, accountSwitcher: true, accountViewMode: 'list', accountQuotaWindow: '5h', autoSwitchAccount: false, proxyEnabled: false, ...opts };
+  const currentOpts = { enabled: true, language: 'zh-CN', overviewRange: 'weeklyQuota', titlebarQuickPanel: true, multiAccount: true, accountSwitcher: true, accountViewMode: 'list', accountQuotaWindow: '5h', autoSwitchAccount: false, autoSwitchQuotaGroup: 'any', proxyEnabled: false, ...opts };
   const panels = context.__agyPanels({
     version: '2.15.0',
     platform: hooks.platform || '',
@@ -316,6 +392,7 @@ function createPanelHarness(accountsData, opts = {}, hooks = {}) {
     defaults: currentOpts,
     options: () => currentOpts,
     fxRate: () => (typeof hooks.fxRate === 'function' ? hooks.fxRate() : hooks.fxRate),
+    fxRates: () => (typeof hooks.fxRates === 'function' ? hooks.fxRates() : hooks.fxRates),
     settingsError: () => '',
     state: () => (typeof hooks.state === 'function' ? hooks.state() : (hooks.state ?? { contextWindow: { maxTokens: 200000 } })),
     accounts: () => accountsData,
@@ -370,7 +447,7 @@ function createPanelHarness(accountsData, opts = {}, hooks = {}) {
     getExternalWorkerDetail: id => (hooks.getExternalWorkerDetail ? hooks.getExternalWorkerDetail(id) : Promise.resolve({ ok: true, session: null })),
     sendExternalWorkerMessage: (id, prompt) => (hooks.sendExternalWorkerMessage ? hooks.sendExternalWorkerMessage(id, prompt) : Promise.resolve({ ok: true, started: true, sessionId: id })),
     abortExternalWorker: id => (hooks.abortExternalWorker ? hooks.abortExternalWorker(id) : Promise.resolve({ ok: true, sessionId: id, signaled: true })),
-    clearExternalWorkers: () => (hooks.clearExternalWorkers ? hooks.clearExternalWorkers() : Promise.resolve({ ok: true, cleared: 0 })),
+    clearExternalWorkers: opts => (hooks.clearExternalWorkers ? hooks.clearExternalWorkers(opts) : Promise.resolve({ ok: true, cleared: 0 })),
     deleteExternalWorker: id => (hooks.deleteExternalWorker ? hooks.deleteExternalWorker(id) : Promise.resolve({ ok: true, deleted: true })),
     openExternalSubagent: (id, o) => hooks.openExternalSubagent?.(id, o),
     closeExternalSubagent: () => hooks.closeExternalSubagent?.(),
@@ -480,6 +557,105 @@ function createPanelHarness(accountsData, opts = {}, hooks = {}) {
     findAll
   };
 }
+
+test('Issue #275 pauses dashboard polling while hidden or outside dashboard tabs and resumes once when visible', () => {
+  const loads = [];
+  const intervals = new Set();
+  const visibilityListeners = new Set();
+  const effects = [];
+  const queued = [];
+  let requestedSubagent = '';
+  const document = {
+    hidden: true,
+    createElement: () => ({ dataset: {}, remove() {} }),
+    head: { append() {} },
+    querySelector: () => null,
+    addEventListener(type, listener) { if (type === 'visibilitychange') visibilityListeners.add(listener); },
+    removeEventListener(type, listener) { if (type === 'visibilitychange') visibilityListeners.delete(listener); }
+  };
+  const ui = createPanelHarness(null, { externalSubagents: true }, {
+    document,
+    useEffect: (effect, deps) => queued.push({ effect, deps }),
+    consumeRequestedExternalSubagent: () => { const id = requestedSubagent; requestedSubagent = ''; return id; },
+    onLoadDashboard: force => loads.push(force),
+    setInterval(fn, delay) { const timer = { fn, delay }; intervals.add(timer); return timer; },
+    clearInterval: timer => intervals.delete(timer)
+  });
+  const render = () => {
+    queued.length = 0;
+    const tree = ui.renderPage();
+    queued.forEach(({ effect, deps }, i) => {
+      const previous = effects[i];
+      if (deps && previous?.deps?.length === deps.length && deps.every((dep, j) => Object.is(dep, previous.deps[j]))) return;
+      previous?.cleanup?.();
+      effects[i] = { deps, cleanup: effect() };
+    });
+    return tree;
+  };
+  const unmount = () => {
+    for (const effect of effects.splice(0)) effect.cleanup?.();
+    ui.unmountComponent('page');
+  };
+  const setHidden = hidden => {
+    document.hidden = hidden;
+    for (const listener of visibilityListeners) listener();
+  };
+  const assertPaused = listenerCount => {
+    assert.equal(intervals.size, 0);
+    assert.equal(visibilityListeners.size, listenerCount);
+  };
+  const activeTimer = () => {
+    assert.equal(visibilityListeners.size, 1);
+    assert.deepEqual([...intervals].map(timer => timer.delay), [15000]);
+    return [...intervals][0];
+  };
+
+  let tree = render();
+  assertPaused(1);
+  assert.deepEqual(loads, []);
+  setHidden(false);
+  const timer = activeTimer();
+  setHidden(false);
+  assert.equal(activeTimer(), timer);
+  assert.deepEqual(loads, [false]);
+  timer.fn();
+  assert.deepEqual(loads, [false, false]);
+
+  document.hidden = true;
+  timer.fn();
+  setHidden(true);
+  assertPaused(1);
+  assert.equal(loads.length, 2);
+  setHidden(false);
+  assert.notEqual(activeTimer(), timer);
+  assert.equal(loads.length, 3);
+
+  for (const tab of ['settings', 'quota']) {
+    ui.find(tree, `agy-tab-${tab}`).props.onClick();
+    tree = render();
+    setHidden(true);
+    setHidden(false);
+    assertPaused(0);
+    assert.equal(loads.length, 3);
+  }
+  for (const tab of ['overview', 'requests', 'errors', 'pricing']) {
+    const previousTimer = [...intervals][0];
+    const previousLoads = loads.length;
+    ui.find(tree, `agy-tab-${tab}`).props.onClick();
+    tree = render();
+    assert.notEqual(activeTimer(), previousTimer);
+    assert.equal(loads.length, previousLoads + 1);
+  }
+
+  unmount();
+  assertPaused(0);
+  requestedSubagent = 'sub_no_dashboard';
+  const previousLoads = loads.length;
+  assert.equal(render().props.initialSessionId, 'sub_no_dashboard');
+  assertPaused(0);
+  assert.equal(loads.length, previousLoads);
+  unmount();
+});
 
 test('AccountSwitcher, Quotas, and Settings implement master switch risk warning, Argon group, integrated native settings, and refresh controls', () => {
   const now = Date.now();
@@ -664,6 +840,34 @@ test('AccountSwitcher, Quotas, and Settings implement master switch risk warning
   }
 });
 
+
+test('Overview shows expired quota and reconciles request totals with Health tooltips', () => {
+  const now = Date.now();
+  const day = 86_400_000;
+  const rangeStart = now - 4 * day;
+  const ui = createPanelHarness(null, { multiAccount: false }, {
+    account: { groups: [{ buckets: [{ bucketId: 'gemini-weekly', resetTimeMs: rangeStart, remainingFraction: 0.5 }] }] }
+  });
+  const request = (id, timestampMs, status, retryErrors = []) => ({ id, timestampMs, model: 'Gemini', status, retryErrors });
+  const tree = ui.renderOverview({ requests: [
+    request('success', rangeStart + 1000, 'success', ['429', '503']),
+    request('recorded-with-success', rangeStart + 2000, 'recorded'),
+    request('recorded-alone', rangeStart + day + 60_000, 'recorded')
+  ] });
+  assert.equal(ui.collectText(ui.find(tree, 'agy-range-summary')), '本轮周限额已过重置时间，待刷新最新周期');
+  const [requestsCard] = ui.findAll(tree, node => node.props?.className === 'pt-card pt-metric');
+  assert.equal(ui.collectText(ui.findAll(requestsCard, node => node.props?.className === 'pt-value')[0]), '3');
+  assert.match(ui.collectText(requestsCard), /1 成功\s+0 错误\s+2 已记录\s+2 重试错误/);
+
+  const [row] = ui.findAll(tree, node => node.props?.className === 'pt-health-row');
+  assert.match(ui.collectText(row), /100%/);
+  const cells = ui.findAll(row, node => node.props?.className === 'pt-health-cell');
+  assert.equal(cells[0].props['data-pt-tip'], '1/1 成功 + 1 已记录 / 2 重试错误');
+  assert.equal(cells[8].props['data-pt-tip'], '1 已记录');
+  assert.ok(cells[8].props.style.background);
+  assert.equal(cells[1].props['data-pt-tip'], '无请求');
+  assert.equal(cells[1].props.style, undefined);
+});
 
 test('Overview defaults to Current weekly quota (本轮周限额内用量), displays exact reset timestamps without middle dots, and exposes Settings control', () => {
   const now = Date.now();
@@ -2152,7 +2356,10 @@ test('createAccountsStore blocks chimera refreshHash collisions, self-heals swit
   };
   const slots = new Map([['gemini:antigravity', makeToken('alpha@example.com', 'at-a1', 'rt-alpha')]]);
   let restoreCalls = 0;
-  const makeVault = ({ backend = 'darwin-keychain' } = {}) => ({
+  const accountHash = (backend, raw) => backend === 'win32-credman'
+    ? createHash('sha256').update(raw).digest('hex').slice(0, 12)
+    : 'H_' + raw;
+  const makeVault = ({ backend = 'linux-secret-service' } = {}) => ({
     supported: true,
     backend,
     slots,
@@ -2162,7 +2369,7 @@ test('createAccountsStore blocks chimera refreshHash collisions, self-heals swit
       if (!slots.has(t)) return { exists: false, hash: '' };
       const raw = slots.get(t);
       const { email, refreshHash } = parseMeta(raw);
-      return { exists: true, hash: `H_${raw}`, ...(email ? { email } : {}), ...(refreshHash ? { refreshHash } : {}) };
+      return { exists: true, hash: accountHash(backend, raw), ...(email ? { email } : {}), ...(refreshHash ? { refreshHash } : {}) };
     },
     copy(from, to, { expectedEmail = '' } = {}) {
       if (!slots.has(from)) return { ok: false, error: 'missing source' };
@@ -2173,7 +2380,7 @@ test('createAccountsStore blocks chimera refreshHash collisions, self-heals swit
         return { ok: false, mismatch: true, actualEmail: email, expectedEmail: expected, error: 'mismatch' };
       }
       slots.set(to, raw);
-      return { ok: true, bytes: raw.length, hash: `H_${raw}`, ...(email ? { email } : {}), ...(refreshHash ? { refreshHash } : {}) };
+      return { ok: true, bytes: raw.length, hash: accountHash(backend, raw), ...(email ? { email } : {}), ...(refreshHash ? { refreshHash } : {}) };
     },
     remove: t => { slots.delete(t); return { ok: true }; },
     saveActiveTo(id, opts) { return this.copy('gemini:antigravity', `agy-powertools:account:${id}`, opts); },
@@ -2187,7 +2394,7 @@ test('createAccountsStore blocks chimera refreshHash collisions, self-heals swit
   try {
     // 1. Chimera detection in syncActive, completeAdd, switchAccount, and refreshCredentials + snapshot stripping
     const env = { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:41001' };
-    const vault = makeVault({ backend: 'darwin-keychain' });
+    const vault = makeVault({ backend: 'linux-secret-service' });
     const store = createAccountsStore(dir, {
       now: () => clock,
       vault,
@@ -2345,7 +2552,7 @@ test('createAccountsStore blocks chimera refreshHash collisions, self-heals swit
     assert.equal(lastOpts.credentialSwitch.expectedEmail, 'alpha@example.com');
     assert.ok(lastOpts.credentialSwitch.switchId);
     assert.ok(lastOpts.profileDir);
-    assert.equal(lastOpts.clearScopePath, winScopePath);
+    assert.equal(lastOpts.clearScopePath, join(lastOpts.profileDir, 'credential-user-scope'));
     assert.equal(existsSync(winScopePath), true, 'scope file stays untouched until worker post-exit');
 
     // Concurrent switch and prepareAdd are rejected while pendingSwitch is live on native Windows
@@ -2644,10 +2851,47 @@ test('Token unit (compact/zh), silent live FX currency display (USD/CNY with 6.7
   // Select CNY -> saves currency and renders NO manual rate panel/input
   setUi.find(tree, 'agy-currency-select-CNY').props.onClick();
   assert.deepEqual({ ...changes.at(-1) }, { currency: 'CNY' });
+  // All 16 global currency options are rendered cleanly with ISO code + symbol labels
+  for (const [code, label] of [
+    ['USD', 'USD ($)'], ['CNY', 'CNY (¥)'], ['HKD', 'HKD (HK$)'], ['TWD', 'TWD (NT$)'],
+    ['EUR', 'EUR (€)'], ['GBP', 'GBP (£)'], ['JPY', 'JPY (¥)'], ['KRW', 'KRW (₩)'],
+    ['THB', 'THB (฿)'], ['SGD', 'SGD (S$)'], ['CAD', 'CAD (C$)'], ['AUD', 'AUD (A$)'],
+    ['BRL', 'BRL (R$)'], ['TRY', 'TRY (₺)'], ['VND', 'VND (₫)'], ['RUB', 'RUB (₽)']
+  ]) {
+    const opt = setUi.find(tree, `agy-currency-select-${code}`);
+    assert.ok(opt, `missing currency option ${code}`);
+    assert.equal(setUi.collectText(opt).trim(), label);
+  }
+  setUi.find(tree, 'agy-currency-select-JPY').props.onClick();
+  assert.deepEqual({ ...changes.at(-1) }, { currency: 'JPY' });
   tree = setUi.renderSettings();
   assert.equal(setUi.find(tree, 'agy-setting-row-cnyRate'), null);
   assert.equal(setUi.find(tree, 'agy-cny-rate-input'), null);
   assert.equal(setUi.collectText(tree).includes('参考汇率'), false);
+
+  // 5. Multi-currency rendering: zero-decimal JPY & VND (no .00 clutter) + 2-decimal THB & EUR
+  const jpyUi = createPanelHarness(null, { enabled: true, language: 'zh-CN', overviewRange: '24h', tokenUnit: 'compact', currency: 'JPY', multiAccount: false }, { fxRates: { JPY: 155 } });
+  const jpyOvText = jpyUi.collectText(jpyUi.renderOverview(sampleDash));
+  assert.ok(jpyOvText.includes('费用 (JPY)'));
+  assert.ok(jpyOvText.includes('¥1,550'));
+  assert.equal(jpyOvText.includes('¥1,550.00'), false);
+  const jpyPriceText = jpyUi.collectText(jpyUi.renderPricing(sampleDash));
+  assert.ok(jpyPriceText.includes('每百万 Token 单价 (JPY)'));
+  assert.ok(jpyPriceText.includes('¥620'));
+  assert.ok(jpyPriceText.includes('¥3,100'));
+
+  const thbUi = createPanelHarness(null, { enabled: true, language: 'en', overviewRange: '24h', tokenUnit: 'compact', currency: 'THB', multiAccount: false }, { fxRates: { THB: 35 } });
+  const thbOvText = thbUi.collectText(thbUi.renderOverview(sampleDash));
+  assert.ok(thbOvText.includes('Cost (THB)'));
+  assert.ok(thbOvText.includes('฿350.00'));
+  const thbPriceText = thbUi.collectText(thbUi.renderPricing(sampleDash));
+  assert.ok(thbPriceText.includes('Price per 1M tokens (THB)'));
+  assert.ok(thbPriceText.includes('฿140.00'));
+
+  const vndUi = createPanelHarness(null, { enabled: true, language: 'en', overviewRange: '24h', tokenUnit: 'compact', currency: 'VND', multiAccount: false });
+  const vndOvText = vndUi.collectText(vndUi.renderOverview(sampleDash));
+  assert.ok(vndOvText.includes('₫254,000'));
+  assert.equal(vndOvText.includes('₫254,000.00'), false);
 
   // Live Settings search from default general tab finds both rows via Chinese & English keywords
   setUi.find(tree, 'agy-settings-cat-general').props.onClick();
@@ -2657,6 +2901,12 @@ test('Token unit (compact/zh), silent live FX currency display (USD/CNY with 6.7
   assert.ok(setUi.find(tree, 'agy-setting-row-currency'));
   assert.equal(setUi.find(tree, 'agy-setting-row-cnyRate'), null);
   assert.equal(setUi.find(tree, 'agy-setting-row-tokenUnit'), null);
+
+  for (const query of ['泰铢', '日元', '欧元', 'THB', 'EUR']) {
+    setUi.find(tree, 'agy-settings-search').props.onChange({ target: { value: query } });
+    tree = setUi.renderSettings();
+    assert.ok(setUi.find(tree, 'agy-setting-row-currency'), `search query "${query}" should find currency row`);
+  }
 
   setUi.find(tree, 'agy-settings-search').props.onChange({ target: { value: '亿' } });
   tree = setUi.renderSettings();
@@ -3580,7 +3830,8 @@ test('Issue #135 Settings renders pasteCollapse toggle and subordinate threshold
   const enRowText = `${enUi.collectText(enRow)} ${enRow.props.description || ''}`;
   const enDrawerText = enUi.collectText(enUi.find(enTree, 'agy-setting-row-pasteCollapseThreshold'));
   assert.ok(enRowText.includes('Auto-attach long pasted text'));
-  assert.ok(enRowText.includes('private conversation directory'));
+  assert.ok(enRowText.includes('local PowerTools data directory'));
+  assert.ok(enRowText.includes('up to 32 MiB'));
   assert.ok(enDrawerText.includes('Threshold'));
   assert.ok(enDrawerText.includes('2,000 chars'));
   assert.equal(/[\u4e00-\u9fff]/.test(enRowText + enDrawerText), false);
@@ -3905,6 +4156,13 @@ test('v2.18.0 UI: 4-protocol Providers, minimal 3-control Subagents Settings, na
   const updatedTrigger = ui.find(tree, 'agy-setting-externalPermission');
   assert.equal(ui.findAll(updatedTrigger, n => n.type === 'icon')[0].props.name, 'shield');
   assert.ok(ui.collectText(updatedTrigger).includes('编辑与命令'));
+  assert.equal(ui.find(tree, 'agy-setting-externalPermission-warning'), null);
+  updatedTrigger.props.onClick();
+  tree = ui.renderSettings();
+  ui.find(tree, 'agy-setting-externalPermission-full-access').props.onClick();
+  assert.deepEqual({ ...changes.at(-1) }, { externalPermission: 'full-access' });
+  tree = ui.renderSettings();
+  assert.match(ui.collectText(ui.find(tree, 'agy-setting-externalPermission-warning')), /明确请求.*关闭沙箱/);
   assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(ui.collectText(tree)), false);
 
   // 3. Native-style 32px OverviewExternalWorkers list
@@ -3992,15 +4250,17 @@ test('v2.18.0 UI: 4-protocol Providers, minimal 3-control Subagents Settings, na
   assert.ok(summaryText.includes('12.4K tok'));
   assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(summaryText), false);
 
-  // Completed turn collapses thinking & tool calls behind a native-style work disclosure row; expanding reveals thinking & tool toggles
-  assert.equal(ui.find(wsTree, 'agy-subws-work-body-0'), null, 'Completed turn work starts collapsed like native Antigravity');
-  ui.find(wsTree, 'agy-subws-work-toggle-0').props.onClick();
-  wsTree = ui.renderPage();
-
   assert.equal(ui.find(wsTree, 'agy-subws-thinking-body-0-0'), null, 'Thinking starts collapsed');
   ui.find(wsTree, 'agy-subws-thinking-toggle-0-0').props.onClick();
   wsTree = ui.renderPage();
   assert.ok(ui.collectText(ui.find(wsTree, 'agy-subws-thinking-body-0-0')).includes('font-weight declarations'));
+
+  assert.equal(ui.find(wsTree, 'agy-subws-tool-group-list-0-tg-0'), null, 'Completed tool group starts auto-collapsed like main conversation');
+  const groupToggle = ui.find(wsTree, 'agy-subws-tool-group-toggle-0-tg-0');
+  assert.ok(groupToggle, 'Completed tool steps are grouped into a single native collapsible');
+  assert.ok(ui.collectText(groupToggle).includes('探索文件，编辑文件'), `Unexpected group summary: ${ui.collectText(groupToggle)}`);
+  groupToggle.props.onClick();
+  wsTree = ui.renderPage();
 
   assert.equal(ui.find(wsTree, 'agy-subws-tool-detail-0-0-1'), null, 'Tool call detail starts collapsed');
   const toolToggle = ui.find(wsTree, 'agy-subws-tool-toggle-0-0-1');
@@ -4521,6 +4781,116 @@ test('Powertools Subagents Context Ring, Context/Speed popovers, Codex terminal 
   assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(ui.collectText(settingsTree)), false);
 });
 
+test('ExternalSubagentsSection shows Codex service tier selector with discovered tiers + presets, updates setting, and clears on switching away from Codex', async () => {
+  const changes = [];
+  const codexCatalog = {
+    available: true,
+    version: '0.173.0',
+    source: 'codex-cli',
+    path: '/opt/homebrew/bin/codex',
+    defaultModel: 'gpt-6.2-sol',
+    defaultEffort: 'xhigh',
+    defaultServiceTier: 'priority',
+    models: [
+      {
+        model: 'gpt-6.2-sol',
+        displayName: 'GPT-6.2-Sol',
+        isDefault: true,
+        defaultReasoningEffort: 'low',
+        supportedReasoningEfforts: [{ reasoningEffort: 'high', description: '' }],
+        defaultServiceTier: 'flex',
+        supportedServiceTiers: [
+          { serviceTier: 'priority', name: 'Fast', description: '2x speed, increased usage' },
+          { serviceTier: 'ultrafast', name: 'Ultrafast', description: 'Fastest responses' }
+        ]
+      },
+      {
+        model: 'cpa/qwen-no-tiers',
+        displayName: 'Qwen No Tiers',
+        isDefault: false,
+        defaultReasoningEffort: 'low',
+        supportedReasoningEfforts: [{ reasoningEffort: 'high', description: '' }],
+        defaultServiceTier: '',
+        supportedServiceTiers: []
+      }
+    ]
+  };
+  const providersStore = [
+    { id: 'prov-relay', name: 'Relay', protocol: 'openai', baseUrl: 'https://relay.example/v1', models: ['gpt-6.2-astra'] }
+  ];
+
+  const ui = createPanelHarness(
+    null,
+    {
+      enabled: true,
+      language: 'zh-CN',
+      externalSubagents: true,
+      externalWorkerTarget: '',
+      externalCodexEffort: '',
+      externalCodexServiceTier: '',
+      externalPermission: 'read-only'
+    },
+    {
+      onChange: patch => changes.push(patch),
+      betaProviders: () => providersStore,
+      externalWorkers: () => ({ codex: codexCatalog, providers: providersStore, active: [], recent: [] }),
+      listExternalWorkers: async () => ({ ok: true, enabled: true, codex: codexCatalog, providers: providersStore, activeWorkers: [], recentWorkers: [] })
+    }
+  );
+
+  // Hidden when target is Auto
+  let settingsTree = ui.renderSettings();
+  ui.find(settingsTree, 'agy-settings-cat-beta').props.onClick();
+  settingsTree = ui.renderSettings();
+  let drawer = ui.find(settingsTree, 'agy-setting-row-externalSubagentsOptions');
+  assert.ok(drawer);
+  assert.equal(ui.find(drawer, 'agy-setting-row-externalCodexServiceTier'), null, 'Service tier row hidden when target is Auto');
+
+  // Pick codex::gpt-6.2-sol -> reveals 速度档位 with config default label and ONLY discovered tiers (no hardcoded presets)
+  ui.find(drawer, 'agy-setting-externalWorkerTarget').props.onClick();
+  settingsTree = ui.renderSettings();
+  ui.find(settingsTree, 'agy-setting-externalWorkerTarget-option-codex::gpt-6.2-sol').props.onClick();
+  settingsTree = ui.renderSettings();
+  drawer = ui.find(settingsTree, 'agy-setting-row-externalSubagentsOptions');
+  const tierRow = ui.find(drawer, 'agy-setting-row-externalCodexServiceTier');
+  assert.ok(tierRow, 'Service tier row appears for Codex targets with supported tiers');
+  assert.ok(ui.collectText(tierRow).includes('速度档位'));
+  assert.ok(ui.collectText(tierRow).includes('跟随配置 (Fast)'));
+  assert.ok(!ui.collectText(tierRow).includes('跟随配置 (flex)'));
+  assert.ok(ui.find(tierRow, 'agy-setting-externalCodexServiceTier-priority'));
+  assert.ok(ui.find(tierRow, 'agy-setting-externalCodexServiceTier-ultrafast'));
+  assert.equal(ui.find(tierRow, 'agy-setting-externalCodexServiceTier-fast'), null, 'No duplicate/hardcoded fast preset');
+  assert.equal(ui.find(tierRow, 'agy-setting-externalCodexServiceTier-flex'), null, 'No hardcoded flex preset');
+
+  // Pick ultrafast -> persists externalCodexServiceTier
+  ui.find(tierRow, 'agy-setting-externalCodexServiceTier-ultrafast').props.onClick();
+  assert.deepEqual({ ...changes.at(-1) }, { externalCodexServiceTier: 'ultrafast' });
+
+  // Switch to Codex model with empty supportedServiceTiers -> clears stale tier and hides row
+  settingsTree = ui.renderSettings();
+  ui.find(settingsTree, 'agy-setting-externalWorkerTarget').props.onClick();
+  settingsTree = ui.renderSettings();
+  ui.find(settingsTree, 'agy-setting-externalWorkerTarget-option-codex::cpa/qwen-no-tiers').props.onClick();
+  assert.deepEqual({ ...changes.at(-1) }, { externalWorkerTarget: 'codex::cpa/qwen-no-tiers', externalCodexServiceTier: '' });
+  settingsTree = ui.renderSettings();
+  assert.equal(ui.find(settingsTree, 'agy-setting-row-externalCodexServiceTier'), null, 'Service tier row hidden for Codex models without tiers');
+
+  // Pick Fast on gpt-6.2-sol then switch to Direct-API model -> clears stale externalCodexServiceTier and hides row
+  ui.find(settingsTree, 'agy-setting-externalWorkerTarget').props.onClick();
+  settingsTree = ui.renderSettings();
+  ui.find(settingsTree, 'agy-setting-externalWorkerTarget-option-codex::gpt-6.2-sol').props.onClick();
+  settingsTree = ui.renderSettings();
+  ui.find(settingsTree, 'agy-setting-externalCodexServiceTier-priority').props.onClick();
+  settingsTree = ui.renderSettings();
+  ui.find(settingsTree, 'agy-setting-externalWorkerTarget').props.onClick();
+  settingsTree = ui.renderSettings();
+  ui.find(settingsTree, 'agy-setting-externalWorkerTarget-option-prov-relay::gpt-6.2-astra').props.onClick();
+  assert.deepEqual({ ...changes.at(-1) }, { externalWorkerTarget: 'prov-relay::gpt-6.2-astra', externalCodexServiceTier: '' });
+  settingsTree = ui.renderSettings();
+  assert.equal(ui.find(settingsTree, 'agy-setting-row-externalCodexServiceTier'), null, 'Service tier row hidden for Direct-API models');
+  assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(ui.collectText(settingsTree)), false);
+});
+
 test('Docked Subagent Pane, Native Markdown/ErrorBoundary fallback, Native k0 Collapsible, Native User Bubble, and Escape handling work cleanly', () => {
   const nativeMdCalls = [];
   const k0Calls = [];
@@ -4658,10 +5028,10 @@ test('Docked Subagent Pane, Native Markdown/ErrorBoundary fallback, Native k0 Co
   dockedTree = ui.renderDockedSubagentPane({ initialSessionId: 'sub_dock_a' });
   assert.equal(ui.find(dockedTree, 'agy-subws-perm-popover'), null);
 
-  // Native user bubble frame class & inner class
-  const bubbleFrames = ui.findAll(dockedTree, n => typeof n.props?.className === 'string' && n.props.className.includes('agy-user-bubble-frame'));
-  assert.equal(bubbleFrames.length, 1);
-  assert.ok(bubbleFrames[0].props.className.includes('relative p-px rounded-xl bg-card-border min-w-0 max-w-full'));
+  // Self-contained user bubble frame & inner classes (no conflicting native agy-user-bubble-frame / p-px / max-w-full)
+  const bubbleFrame = ui.find(dockedTree, 'agy-subws-prompt-frame-0');
+  assert.ok(bubbleFrame, 'Subagent prompt renders self-contained frame wrapper');
+  assert.equal(bubbleFrame.props.className, 'pt-ext-user-bubble-frame');
   assert.equal(ui.find(dockedTree, 'agy-subws-prompt-0').props.className, 'pt-ext-user-bubble-inner');
 
   // Native c4 markdown was invoked with exact contract
@@ -4671,9 +5041,10 @@ test('Docked Subagent Pane, Native Markdown/ErrorBoundary fallback, Native k0 Co
   assert.equal(nativeMdCalls.at(-1).disableBrowserPreview, true);
   assert.equal(nativeMdCalls.at(-1).className, 'pt-ext-native-md');
 
-  // Native k0 collapsible used for Thinking, Tool call, and Changed files card
+  // Native k0 collapsible used for Thinking, Tool group, Tool call, and Changed files card
   const k0Ids = k0Calls.map(c => c.dataTestId);
   assert.ok(k0Ids.includes('agy-subws-thinking-toggle-0-0'), 'Thinking uses native k0');
+  assert.ok(k0Ids.includes('agy-subws-tool-group-toggle-0-tg-0'), 'Tool group uses native k0 with b0c contract');
   assert.ok(k0Ids.includes('agy-subws-tool-toggle-0-0-0'), 'Tool call uses native k0');
   assert.ok(k0Ids.includes('agy-subws-files-toggle-0'), 'Changed files card uses native k0');
   assert.ok(k0Calls.every(c => c.defaultExpanded === false && c.triggerIsFn === true), 'k0 uses defaultExpanded: false and render-function trigger');
@@ -4911,9 +5282,12 @@ test('Issues #173 & #174 + PR #162: >3 account popover flex-shrink:0, opt-in bea
   assert.equal(evUi.find(evTree, 'agy-events-empty'), null, 'Clear filter restores rows and resets device filter');
   assert.equal(evUi.find(evTree, 'agy-device-filter-all').props.selected, true);
 
-  // PR #162: ProgressOrb pauses RAF on window blur/hidden and wakes on focus
+  // PR #162 & Issue #215: ProgressOrb animates under OS prefers-reduced-motion while still pausing RAF on window blur/hidden and waking on focus
   assert.match(panelsSrc, /const inForeground=\(\)=>!document\.hidden&&document\.hasFocus\?\.\(\)!==false;/);
   assert.match(panelsSrc, /globalThis\.window\?\.addEventListener\?\.\('blur',wake\)/);
+  const orbSrcMatch = panelsSrc.match(/function ProgressOrb\([\s\S]*?\n    \}\r?\n    const DOT_PROGRESS_COUNT=/);
+  assert.ok(orbSrcMatch, 'ProgressOrb source block found');
+  assert.doesNotMatch(orbSrcMatch[0], /matchMedia\??\.\(['"`][^'"`]*prefers-reduced-motion/, 'ProgressOrb must not freeze under OS prefers-reduced-motion (Issue #215)');
 
   // Strict hygiene: zero middle dots, zero raw numeric CSS font-weight, zero personal paths
   assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(panelsSrc), false, 'lib/native-panels.js must have ZERO forbidden middle dots');
@@ -5044,4 +5418,1872 @@ test('PR #166 autoAllow, PR #172 sidebarRunningGroupKeepUnread, PR #175 betaSide
   sshWinUi.find(sshWinTree, 'agy-settings-cat-accounts').props.onClick();
   sshWinTree = sshWinUi.renderSettings();
   assert.equal(sshWinUi.find(sshWinTree, 'agy-setting-row-windowsDirectLauncher'), null);
+});
+
+test('Windows switch distinguishes worker readiness, reload drift, temporary vault errors and desktop confirmation', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-acct-verified-switch-'));
+  const statePath = join(dir, 'accounts.json');
+  const ackPath = join(dir, 'relaunch-ack.json');
+  let clock = 1_796_000_000_000;
+  const a = { id: 'acct-a', email: 'alpha@example.test', exists: true, hash: 'aaaaaaaaaaaa', refreshHash: '111111111111' };
+  const b = { id: 'acct-b', email: 'beta@example.test', exists: true, hash: 'bbbbbbbbbbbb', refreshHash: '222222222222' };
+  const slots = new Map([[a.id, a], [b.id, b]]);
+  let active = a;
+  let unavailable = false;
+  const backups = [];
+  let launch;
+  let failLaunch = false;
+  const vault = {
+    supported: true,
+    backend: 'win32-credman',
+    inspectSaved: id => unavailable ? { exists: false, unavailable: true } : slots.get(id),
+    inspectActive: () => active,
+    saveActiveTo(id) { backups.push(id); slots.set(id, { ...active }); return { ok: true, ...active }; },
+    restoreToActive() { assert.fail('host must not do a live restore'); }
+  };
+  try {
+    writeFileSync(statePath, JSON.stringify({ activeId: a.id, accounts: [a, b].map(v => ({
+      id: v.id, email: v.email, credHash: v.hash, refreshHash: v.refreshHash, hasCredential: true
+    })) }));
+    const store = createAccountsStore(dir, {
+      platform: 'win32', userDataDir: dir, now: () => clock, vault, env: { ANTIGRAVITY_LS_ADDRESS: 'old-session' },
+      relaunch: async opts => {
+        launch = opts;
+        return failLaunch ? { scheduled: false, reason: 'relaunch-blocked' } : { scheduled: true };
+      }
+    });
+    unavailable = true;
+    assert.throws(() => store.switchAccount(b.id), /暂时无法读取/);
+    assert.equal(store.list().accounts.find(v => v.id === b.id).hasCredential, true);
+    unavailable = false;
+    failLaunch = true;
+    await assert.rejects(() => store.switchAccount(b.id, { auto: true }), /relaunch-blocked/);
+    assert.equal(store.list().switchPending, undefined);
+    assert.equal(store.list().lastAutoSwitchAtMs, 0);
+    failLaunch = false;
+    const scheduled = await store.switchAccount(b.id, { auto: true });
+    assert.equal(scheduled.activeId, a.id);
+    assert.equal(scheduled.switchPending, true);
+    const pendingId = launch.credentialSwitch.switchId;
+    assert.equal(launch.credentialSwitch.expectedHash, b.hash);
+    active = b;
+    writeFileSync(ackPath, JSON.stringify({ state: 'ready', switchId: pendingId, at: clock }));
+    let backupsBefore = backups.length;
+    assert.equal(store.syncActive({ email: b.email, lsAddress: 'different' }).pendingSwitchIgnored, true);
+    assert.equal(backups.length, backupsBefore);
+    assert.equal(store.list().activeId, a.id);
+
+    writeFileSync(ackPath, JSON.stringify({ state: 'restored', appliedSwitchId: pendingId, at: clock }));
+    assert.equal(store.syncActive({ email: b.email, lsAddress: 'different' }).pendingSwitchIgnored, true);
+    writeFileSync(ackPath, JSON.stringify({ state: 'launched', ok: true, appliedSwitchId: pendingId, at: clock }));
+    assert.equal(store.syncActive({ email: a.email, lsAddress: 'different' }).pendingSwitchIgnored, true);
+    clock += 21_000;
+    const cached = store.syncActive({ email: a.email, lsAddress: 'different' });
+    assert.equal(cached.switchMismatch.reason, 'desktop-account-mismatch');
+    assert.equal(cached.activeId, a.id);
+    assert.equal(cached.accounts.find(v => v.id === b.id).hasCredential, true);
+    assert.equal(cached.switchPending, undefined);
+    assert.equal(cached.manualSwitchConfirmed, undefined);
+    assert.equal(backups.length, backupsBefore);
+    assert.throws(() => store.switchAccount(b.id, { auto: true }), /冷却中/);
+
+    await store.switchAccount(b.id);
+    active = { ...b, hash: 'bbbbbbbbbbb1' }; // Legitimate access-token rotation preserves the account owner.
+    writeFileSync(ackPath, JSON.stringify({ state: 'launched', ok: true, appliedSwitchId: launch.credentialSwitch.switchId, at: clock }));
+    const confirmed = store.syncActive({ email: b.email.toUpperCase(), lsAddress: 'old-session' });
+    assert.equal(confirmed.activeId, b.id);
+    assert.equal(confirmed.canRecordQuota, true);
+    assert.equal(confirmed.switchPending, undefined);
+    assert.equal(confirmed.manualSwitchConfirmed, true);
+    assert.equal(store.syncActive({ email: b.email }).manualSwitchConfirmed, undefined);
+    assert.equal(backups.at(-1), b.id);
+
+    await store.switchAccount(a.id);
+    writeFileSync(ackPath, JSON.stringify({ state: 'launched', ok: false, failedSwitchId: launch.credentialSwitch.switchId, reason: 'credential-readback-mismatch', at: clock }));
+    const failed = store.syncActive({ email: '' });
+    assert.equal(failed.switchMismatch.reason, 'credential-readback-mismatch');
+    assert.equal(failed.switchPending, undefined);
+    assert.equal(failed.accounts.find(v => v.id === a.id).hasCredential, true);
+    await store.switchAccount(a.id);
+    clock += 5 * 60 * 1000;
+    assert.equal(store.syncActive({ email: '' }).switchMismatch.reason, 'switch-confirmation-timeout');
+    assert.equal(store.list().activeId, b.id);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('OverviewExternalWorkers, DockedSubagentPane, and Settings isolate subagents per Antigravity conversation with optional All-chats toggle', async () => {
+  let currentConvId = 'conv-a';
+  const statusRequests = [];
+  const clearRequests = [];
+  const openedTabs = [];
+  const runEffects = [];
+  const cleanups = [];
+  const flushEffects = () => {
+    for (const fn of runEffects.splice(0)) {
+      const cleanup = fn();
+      if (typeof cleanup === 'function') cleanups.push(cleanup);
+    }
+  };
+
+  const workerA = { sessionId: 'sub_a1', parentConversationId: 'conv-a', role: 'Alpha Worker', backend: 'api', model: 'gpt-test', status: 'running', usage: { inputTokens: 1000, outputTokens: 200, totalTokens: 1200 } };
+  const workerC = { sessionId: 'sub_c1', parentConversationId: 'conv-c', role: 'Gamma Worker', backend: 'codex', model: 'gpt-5.4', status: 'completed', usage: { inputTokens: 2000, outputTokens: 400, totalTokens: 2400 } };
+  const workerLegacy = { sessionId: 'sub_legacy', role: 'Legacy Unscoped', backend: 'api', model: 'gpt-test', status: 'completed', usage: { inputTokens: 500, outputTokens: 100, totalTokens: 600 } };
+  const allWorkers = [workerA, workerC, workerLegacy];
+
+  const scopedResponse = opts => {
+    const cid = opts?.conversationId || '';
+    const inScope = w => !cid || w.parentConversationId === cid || (opts?.includeUnscoped && !w.parentConversationId);
+    const active = allWorkers.filter(w => w.status === 'running' && inScope(w));
+    const recent = allWorkers.filter(w => w.status !== 'running' && inScope(w));
+    return {
+      ok: true,
+      ...(cid ? { conversationId: cid } : {}),
+      active,
+      recent,
+      totalActiveCount: allWorkers.filter(w => w.status === 'running').length,
+      totalRecentCount: allWorkers.filter(w => w.status !== 'running').length
+    };
+  };
+
+  const ui = createPanelHarness(
+    null,
+    { enabled: true, language: 'zh-CN', externalSubagents: true },
+    {
+      state: () => ({ conversationId: currentConvId, contextWindow: { maxTokens: 200000 } }),
+      useEffect: fn => runEffects.push(fn),
+      externalWorkers: () => ({ active: [workerA], recent: [workerC, workerLegacy], totalActiveCount: 1, totalRecentCount: 2 }),
+      externalWorkerDetail: id => allWorkers.find(w => w.sessionId === id) || null,
+      getExternalWorkerStatus: async opts => {
+        statusRequests.push(opts || {});
+        return scopedResponse(opts);
+      },
+      clearExternalWorkers: async opts => {
+        clearRequests.push(opts || {});
+        return { ok: true, clearedCount: 1 };
+      },
+      onOpenManagementTab: tab => openedTabs.push(tab)
+    }
+  );
+
+  // 1. Overview groups unattributed workers separately and excludes conv-c.
+  let ovTree = ui.renderOverviewExternalWorkers();
+  flushEffects();
+  await new Promise(r => setImmediate(r));
+  ovTree = ui.renderOverviewExternalWorkers();
+  assert.ok(ovTree, 'conv-a renders OverviewExternalWorkers');
+  assert.ok(ui.find(ovTree, 'agy-external-worker-row-sub_a1'));
+  assert.equal(ui.find(ovTree, 'agy-external-worker-row-sub_c1'), null);
+  assert.ok(ui.find(ui.find(ovTree, 'agy-external-overview-unattributed'), 'agy-external-worker-row-sub_legacy'));
+  assert.equal(statusRequests.at(-1)?.conversationId, 'conv-a');
+
+  // 2. Switching to conv-b keeps only the unattributed worker visible.
+  currentConvId = 'conv-b';
+  ovTree = ui.renderOverviewExternalWorkers();
+  assert.ok(ui.find(ovTree, 'agy-external-worker-row-sub_legacy'));
+  assert.equal(ui.find(ovTree, 'agy-external-worker-row-sub_a1'), null);
+
+  // 3. Conv-c shows its own worker and the unattributed group.
+  currentConvId = 'conv-c';
+  ovTree = ui.renderOverviewExternalWorkers();
+  assert.ok(ovTree);
+  assert.ok(ui.find(ovTree, 'agy-external-worker-row-sub_c1'));
+  assert.equal(ui.find(ovTree, 'agy-external-worker-row-sub_a1'), null);
+  assert.ok(ui.find(ui.find(ovTree, 'agy-external-overview-unattributed'), 'agy-external-worker-row-sub_legacy'));
+
+  // 4. DockedSubagentPane on conv-c scopes right sidebar to conv-c by default and exposes All-chats toggle
+  let dockedTree = ui.renderDockedSubagentPane({ initialSessionId: 'sub_c1', conversationId: 'conv-c' });
+  const dockedSide = ui.find(dockedTree, 'agy-subws-sidebar');
+  assert.ok(dockedSide);
+  assert.ok(ui.find(dockedSide, 'agy-subws-scope-toggle'));
+  assert.equal(ui.find(dockedSide, 'agy-subws-scope-session').props['aria-pressed'], true);
+  assert.ok(ui.find(dockedSide, 'agy-subws-side-row-sub_c1'));
+  assert.equal(ui.find(dockedSide, 'agy-subws-side-row-sub_a1'), null);
+  assert.ok(ui.find(ui.find(dockedSide, 'agy-subws-group-unattributed'), 'agy-subws-side-row-sub_legacy'));
+
+  // Scoped Clear completed passes conversationId: 'conv-c'
+  ui.find(dockedSide, 'agy-subws-clear').props.onClick();
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual({ ...clearRequests.at(-1) }, { conversationId: 'conv-c' });
+  const afterClear = ui.renderDockedSubagentPane({ initialSessionId: 'sub_c1', conversationId: 'conv-c' });
+  assert.ok(ui.find(ui.find(afterClear, 'agy-subws-group-unattributed'), 'agy-subws-side-row-sub_legacy'));
+
+  // Clicking "全部会话" reveals all/legacy sessions; switching conversation resets back to "当前会话"
+  ui.find(dockedSide, 'agy-subws-scope-all').props.onClick();
+  dockedTree = ui.renderDockedSubagentPane({ initialSessionId: 'sub_c1', conversationId: 'conv-c' });
+  const allSide = ui.find(dockedTree, 'agy-subws-sidebar');
+  assert.equal(ui.find(allSide, 'agy-subws-scope-all').props['aria-pressed'], true);
+  assert.ok(ui.find(allSide, 'agy-subws-side-row-sub_a1'));
+  assert.ok(ui.find(allSide, 'agy-subws-side-row-sub_c1'));
+  assert.ok(ui.find(allSide, 'agy-subws-side-row-sub_legacy'));
+
+  currentConvId = 'conv-a';
+  dockedTree = ui.renderDockedSubagentPane({ initialSessionId: 'sub_a1', conversationId: 'conv-a' });
+  const resetSide = ui.find(dockedTree, 'agy-subws-sidebar');
+  assert.equal(ui.find(resetSide, 'agy-subws-scope-session').props['aria-pressed'], true, 'Conversation change must reset docked scope back to current session');
+  assert.ok(ui.find(resetSide, 'agy-subws-side-row-sub_a1'));
+  assert.equal(ui.find(resetSide, 'agy-subws-side-row-sub_c1'), null);
+
+  // 5. Fullscreen SubagentWorkspaceView shows ALL sessions including legacy unscoped
+  const fsTree = ui.renderSubagentWorkspace({ initialSessionId: 'sub_a1', mode: 'fullscreen' });
+  const fsSide = ui.find(fsTree, 'agy-subws-sidebar');
+  assert.ok(ui.find(fsSide, 'agy-subws-side-row-sub_a1'));
+  assert.ok(ui.find(fsSide, 'agy-subws-side-row-sub_c1'));
+  assert.ok(ui.find(fsSide, 'agy-subws-side-row-sub_legacy'));
+
+  // 6. Settings -> Subagents (Powertools) exposes "查看全部" entry opening fullscreen subagents view
+  let settingsTree = ui.renderSettings();
+  ui.find(settingsTree, 'agy-settings-cat-beta').props.onClick();
+  settingsTree = ui.renderSettings();
+  const openAllBtn = ui.find(settingsTree, 'agy-setting-open-all-subagents');
+  assert.ok(openAllBtn, 'Settings must expose entry to inspect all/legacy subagents');
+  openAllBtn.props.onClick();
+  assert.deepEqual(openedTabs, ['subagents']);
+
+  assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(ui.collectText(dockedTree)), false);
+  assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(ui.collectText(settingsTree)), false);
+  for (const c of cleanups) c();
+});
+
+test('SubagentWorkspaceView merges consecutive silent tool steps into native k0 b0c tool groups with live auto-expand/auto-collapse and native thought duration', () => {
+  const k0Records = [];
+  const MockK0 = props => {
+    k0Records.push({
+      dataTestId: props.dataTestId,
+      defaultExpanded: props.defaultExpanded,
+      isActive: props.isActive,
+      maxHeight: props.maxHeight,
+      autoScroll: props.autoScroll,
+      smoothScroll: props.smoothScroll
+    });
+    const trig = typeof props.trigger === 'function' ? props.trigger(Boolean(props.isActive)) : props.trigger;
+    return { type: 'native-k0', props: { 'data-testid': props.dataTestId, isActive: props.isActive }, children: [trig, ...(props.children || [])] };
+  };
+
+  const nowTs = Date.now();
+  let currentSession = {
+    sessionId: 'sub_grp_live',
+    role: 'Custom UI Author',
+    backend: 'api',
+    providerName: 'Magpie',
+    model: 'ar/gpt-6.2-sol',
+    permission: 'workspace-exec',
+    status: 'running',
+    phase: 'tool',
+    startedAt: nowTs - 80_000,
+    durationMs: 80_000,
+    turns: [
+      {
+        id: 't_live',
+        prompt: 'Inspect files and run tests',
+        status: 'running',
+        startedAt: nowTs - 80_000,
+        steps: [
+          {
+            index: 1,
+            startedAt: nowTs - 80_000,
+            thinking: 'Planning read order',
+            thinkingDurationMs: 8000,
+            toolCalls: [
+              { name: 'read_file', path: 'lib/native-ui.js', durationMs: 100, ok: true },
+              { name: 'search_files', path: 'lib', durationMs: 120, ok: true }
+            ],
+            text: ''
+          },
+          {
+            index: 2,
+            startedAt: nowTs - 50_000,
+            thinking: '',
+            toolCalls: [
+              { name: 'run_command', summary: 'exit 0', durationMs: 1400, ok: true },
+              { name: 'edit_file', path: 'lib/native-panels.js', added: 5, removed: 2, durationMs: 80, ok: false }
+            ],
+            text: ''
+          }
+        ]
+      }
+    ]
+  };
+
+  const ui = createPanelHarness(
+    null,
+    { enabled: true, language: 'zh-CN', externalSubagents: true, externalPermission: 'workspace-exec' },
+    {
+      bindings: { k0: MockK0 },
+      k0: MockK0,
+      // Simulate the status list lagging behind the detail response.
+      externalWorkers: () => ({ active: [{ ...currentSession, status: 'running' }], recent: [] }),
+      externalWorkerDetail: () => currentSession
+    }
+  );
+
+  // 1. Running multi-step silent exploration merges into 1 native k0 group with isActive: true, maxHeight: 500, autoScroll: true, and elapsed timer
+  k0Records.length = 0;
+  let tree = ui.renderSubagentWorkspace({ initialSessionId: 'sub_grp_live', mode: 'docked' });
+  const liveText = ui.collectText(tree);
+  assert.ok(liveText.includes('思考了 8 秒'), `Expected native thought duration, got: ${liveText}`);
+  const groupCalls = k0Records.filter(r => r.dataTestId === 'agy-subws-tool-group-toggle-0-tg-0');
+  assert.equal(groupCalls.length, 1, 'Consecutive silent steps must merge into 1 single tool group');
+  assert.equal(groupCalls[0].isActive, true, 'Running trailing tool group passes isActive: true for native auto-expand');
+  assert.equal(groupCalls[0].maxHeight, 500);
+  assert.equal(groupCalls[0].autoScroll, true);
+  assert.equal(groupCalls[0].smoothScroll, false);
+  const elapsedNode = ui.find(tree, 'tool-group-elapsed');
+  assert.ok(elapsedNode, 'Running tool group renders native tool-group-elapsed timer');
+
+  // 2. Completing the turn flips isActive to false (native auto-collapse), shows combined summary and failure count badge
+  currentSession = {
+    ...currentSession,
+    status: 'completed',
+    phase: 'completed',
+    turns: [{
+      ...currentSession.turns[0],
+      status: 'completed'
+    }]
+  };
+  ui.unmountComponent('subagent-workspace');
+  k0Records.length = 0;
+  tree = ui.renderSubagentWorkspace({ initialSessionId: 'sub_grp_live', mode: 'docked' });
+  const doneFullText = ui.collectText(tree);
+  const doneGroup = k0Records.find(r => r.dataTestId === 'agy-subws-tool-group-toggle-0-tg-0');
+  assert.equal(doneGroup.isActive, false, 'Completed tool group flips isActive to false for native auto-collapse');
+  assert.ok(doneFullText.includes('探索文件，运行命令，编辑文件'), `Expected combined label, got: ${doneFullText}`);
+  assert.ok(doneFullText.includes('1 项失败'), `Expected failure badge on collapsed group, got: ${doneFullText}`);
+  assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(doneFullText), false);
+});
+
+test('Subagent drawer keeps its in-flight detail across a status flip and restores cached sessions on switch', async t => {
+  const a = { sessionId: 'sub_cache_a', role: 'A', status: 'running', phase: 'thinking' };
+  const b = { sessionId: 'sub_cache_b', role: 'B', status: 'completed' };
+  const requests = [];
+  let finishStatus, detailSeed = null;
+  const freshStatus = new Promise(resolve => { finishStatus = resolve; });
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const effects = [];
+  const intervals = new Set();
+  let queued = [];
+  const ui = createPanelHarness(null, { enabled: true, language: 'zh-CN', externalSubagents: true }, {
+    useEffect: (effect, deps) => queued.push({ effect, deps }),
+    setInterval(fn, delay) { const timer = { fn, delay }; intervals.add(timer); return timer; },
+    clearInterval: timer => intervals.delete(timer),
+    externalWorkers: () => ({ active: [], recent: [{ ...a, status: 'completed', durationMs: 900_000 }, b] }),
+    externalWorkerDetail: () => detailSeed,
+    getExternalWorkerStatus: () => freshStatus,
+    getExternalWorkerDetail: sid => new Promise(resolve => { requests.push({ sid, resolve }); })
+  });
+  const unmount = () => {
+    for (const entry of effects.splice(0)) entry.cleanup?.();
+    ui.unmountComponent('subagent-workspace');
+  };
+  t.after(unmount);
+  const render = (initialSessionId = a.sessionId) => {
+    queued = [];
+    const tree = ui.renderSubagentWorkspace({ initialSessionId });
+    queued.forEach(({ effect, deps }, i) => {
+      const prev = effects[i];
+      if (deps && prev?.deps?.length === deps.length && deps.every((dep, j) => Object.is(dep, prev.deps[j]))) return;
+      prev?.cleanup?.();
+      effects[i] = { deps, cleanup: effect() };
+    });
+    return tree;
+  };
+  let tree = render();
+  assert.equal(ui.collectText(ui.find(tree, 'agy-subws-loading')), '正在加载对话记录…');
+  assert.deepEqual(requests.map(req => req.sid), [a.sessionId]);
+  assert.deepEqual([...intervals].map(timer => timer.delay), [8000]);
+
+  finishStatus({ ok: true, active: [a], recent: [b] });
+  await settle();
+  tree = render();
+  assert.match(ui.collectText(tree), /停止/, 'new status takes effect while detail is pending');
+  assert.deepEqual([...intervals].map(timer => timer.delay), [1200, 1000]);
+  assert.deepEqual(requests.map(req => req.sid), [a.sessionId], 'the running cadence must not restart detail');
+
+  const detailFor = row => ({
+    ...row,
+    role: `${row.role} conversation title`,
+    turns: [{ prompt: `Prompt ${row.role}`, steps: [{ text: `Step ${row.role}` }] }]
+  });
+  requests[0].resolve({ ok: true, session: detailFor(a) });
+  await settle();
+  tree = render();
+  assert.equal(ui.find(tree, 'agy-subws-loading'), null);
+  assert.match(ui.collectText(tree), /A conversation title/);
+  assert.equal(ui.collectText(ui.find(tree, 'agy-subws-prompt-0')), 'Prompt A');
+  assert.equal(ui.collectText(ui.find(tree, 'agy-subws-step-text-0-0')), 'Step A');
+
+  tree = render(b.sessionId);
+  assert.doesNotMatch(ui.collectText(tree), /A conversation title|Prompt A|Step A/, 'the first render for B cannot show conversation A');
+  assert.ok(ui.find(tree, 'agy-subws-loading'));
+  assert.equal(requests[1].sid, b.sessionId);
+  requests[1].resolve({ ok: true, session: detailFor(b) });
+  await settle();
+  tree = render(b.sessionId);
+  assert.equal(ui.collectText(ui.find(tree, 'agy-subws-prompt-0')), 'Prompt B');
+
+  tree = render();
+  assert.equal(ui.collectText(ui.find(tree, 'agy-subws-prompt-0')), 'Prompt A', 'the cached detail renders before its new request resolves');
+  assert.equal(ui.collectText(ui.find(tree, 'agy-subws-step-text-0-0')), 'Step A');
+
+  unmount();
+  detailSeed = detailFor({ ...a, role: 'Stale snapshot', status: 'completed' });
+  tree = render();
+  assert.equal(ui.collectText(ui.find(tree, 'agy-subws-prompt-0')), 'Prompt A', 'reopening prefers the cached detail to the stale seed');
+
+  assert.deepEqual(requests.slice(2).map(req => req.sid), [a.sessionId, a.sessionId]);
+  const [slow, fast] = requests.slice(2); // The slow request started before unmount.
+  fast.resolve({ ok: true, session: detailFor({ ...a, role: 'New snapshot' }) });
+  await settle();
+  slow.resolve({ ok: true, session: detailSeed });
+  await settle();
+
+  unmount();
+  tree = render();
+  assert.equal(ui.collectText(ui.find(tree, 'agy-subws-prompt-0')), 'Prompt New snapshot', 'the unmounted drawer cannot replace newer cached detail');
+});
+
+test('Subagent drawer shows loading on the first frame for a known session without list or detail', () => {
+  const ui = createPanelHarness(null, { enabled: true, language: 'zh-CN', externalSubagents: true }, {
+    useEffect: () => {},
+    externalWorkers: () => ({ active: [], recent: [] }),
+    externalWorkerDetail: () => null
+  });
+  const tree = ui.renderSubagentWorkspace({ initialSessionId: 'sub_pending' });
+  assert.equal(ui.find(tree, 'agy-subws-empty'), null);
+  assert.equal(ui.collectText(ui.find(tree, 'agy-subws-loading')), '正在加载对话记录…');
+
+  ui.unmountComponent('subagent-workspace');
+  const empty = ui.renderSubagentWorkspace({});
+  assert.ok(ui.find(empty, 'agy-subws-empty'));
+  assert.equal(ui.find(empty, 'agy-subws-loading'), null);
+});
+
+test('Overview and workspace share clear state, preserve the running selection, and ignore late polls', async () => {
+  const first = { sessionId: 'sub_first', role: 'First running', status: 'running' };
+  const live = { sessionId: 'sub_live', role: 'Keep running', status: 'running' };
+  const active = [first, live];
+  const stale = { sessionId: 'sub_stale', role: 'Stale history', status: 'stale' };
+  const old = { ok: true, active, recent: [stale] };
+  const late = Promise.withResolvers();
+  let nextClear = Promise.withResolvers();
+  let clearCalls = 0;
+  const effects = [];
+  const ui = createPanelHarness(null, { externalSubagents: true }, {
+    useEffect: effect => { effects.push(effect); },
+    externalWorkers: () => old,
+    getExternalWorkerStatus: () => late.promise,
+    clearExternalWorkers: () => { clearCalls++; return nextClear.promise; }
+  });
+  const overview = () => ui.renderOverviewExternalWorkers();
+  const workspace = () => ui.renderSubagentWorkspace({ initialSessionId: live.sessionId });
+  const findOv = id => ui.find(overview(), `agy-external-overview-${id}`);
+  const findWs = id => ui.find(workspace(), `agy-subws-${id}`);
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  const click = node => node.props.onClick();
+  click(findOv('toggle'));
+  const collapsed = overview();
+  const clean = ui.find(collapsed, 'agy-external-overview-clear');
+  const toggle = ui.find(collapsed, 'agy-external-overview-toggle');
+  assert.equal(toggle.props['aria-expanded'], false);
+  assert.ok(ui.findAll(collapsed, n => n.children?.includes(clean) && n.children?.includes(toggle)).length);
+  assert.ok(findWs('clear'), 'Running work never blocks clearing history');
+  const cleanups = effects.splice(0).map(effect => effect()).filter(fn => typeof fn === 'function');
+  try {
+    click(clean);
+    click(findWs('clear'));
+    assert.equal(clearCalls, 1);
+    assert.equal(findOv('clear').props.disabled, true);
+    assert.equal(findWs('clear').props.disabled, true);
+    nextClear.resolve({ ok: false, error: 'Could not read snapshot' });
+    await tick();
+    assert.ok(findOv('clear-error'));
+    assert.ok(findWs('clear-error'));
+    assert.ok(findWs('side-row-sub_stale'));
+    assert.equal(findOv('toggle').props['aria-expanded'], false);
+
+    nextClear = Promise.withResolvers();
+    click(findOv('clear'));
+    nextClear.resolve({ ok: true, active });
+    await tick();
+    late.resolve(old);
+    await tick();
+    assert.equal(clearCalls, 2);
+    assert.equal(findOv('toggle').props['aria-expanded'], false);
+    assert.equal(findOv('clear'), null);
+    assert.equal(findWs('clear'), null);
+    assert.equal(findWs('side-row-sub_stale'), null);
+    assert.equal(findWs('side-row-sub_live').props['data-active'], 'true');
+    assert.ok(ui.find(workspace(), 'agy-ext-subagent-stop'));
+  } finally { cleanups.forEach(fn => fn()); }
+
+  const staleUi = createPanelHarness(null, { externalSubagents: true }, {
+    externalWorkers: () => ({ active: [], recent: [stale] }),
+    clearExternalWorkers: async () => ({ ok: true, active: [] }),
+    externalWorkerDetail: () => ({ ...stale, status: 'running', turns: [{ status: 'running', prompt: 'Saved prompt' }] })
+  });
+  const history = staleUi.renderSubagentWorkspace({ initialSessionId: stale.sessionId });
+  assert.ok(staleUi.find(history, 'agy-subws-clear'));
+  assert.ok(staleUi.find(history, 'agy-subws-prompt-0'));
+  assert.equal(staleUi.find(history, 'agy-ext-subagent-stop'), null);
+  click(staleUi.find(history, 'agy-subws-clear'));
+  await tick();
+  assert.equal(staleUi.renderOverviewExternalWorkers(), null);
+});
+
+test('clearing history retains the selected stale session and accepts its pending detail', async t => {
+  const stale = { sessionId: 'sub_retained', role: 'Retained stale', status: 'stale' };
+  const done = { sessionId: 'sub_deleted', role: 'Removed completion', status: 'completed' };
+  const pending = Promise.withResolvers();
+  const effects = [];
+  let queued = [];
+  let requests = 0;
+  const ui = createPanelHarness(null, { enabled: true, externalSubagents: true }, {
+    useEffect: (effect, deps) => queued.push({ effect, deps }),
+    externalWorkers: () => ({ active: [], recent: [stale, done] }),
+    getExternalWorkerDetail: () => { requests++; return pending.promise; },
+    clearExternalWorkers: async () => ({ ok: true, active: [], recent: [stale] })
+  });
+  t.after(() => effects.forEach(entry => entry.cleanup?.()));
+  const render = () => {
+    queued = [];
+    const tree = ui.renderSubagentWorkspace({ initialSessionId: stale.sessionId });
+    queued.forEach(({ effect, deps }, i) => {
+      const prev = effects[i];
+      if (deps && prev?.deps?.length === deps.length && deps.every((dep, j) => Object.is(dep, prev.deps[j]))) return;
+      prev?.cleanup?.();
+      effects[i] = { deps, cleanup: effect() };
+    });
+    return tree;
+  };
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  const tree = render();
+  assert.equal(requests, 1);
+  ui.find(tree, 'agy-subws-clear').props.onClick();
+  await tick();
+  render(); // Apply the selection effect for the clear response.
+  const cleared = render();
+  assert.equal(ui.find(cleared, 'agy-subws-side-row-sub_deleted'), null);
+  assert.equal(ui.find(cleared, 'agy-subws-side-row-sub_retained').props['data-active'], 'true');
+  pending.resolve({ ok: true, session: { ...stale, turns: [{ prompt: 'Retained prompt' }] } });
+  await tick();
+  assert.equal(ui.collectText(ui.find(render(), 'agy-subws-prompt-0')), 'Retained prompt');
+  ui.unmountComponent('subagent-workspace');
+  const reopened = ui.renderSubagentWorkspace({ initialSessionId: stale.sessionId });
+  assert.equal(ui.collectText(ui.find(reopened, 'agy-subws-prompt-0')), 'Retained prompt');
+  assert.ok(ui.find(ui.renderOverviewExternalWorkers(), 'agy-external-worker-row-sub_retained'));
+});
+
+test('opening a new session from Overview does not replay an earlier clear', async t => {
+  const a = { sessionId: 'sub_retained_a', role: 'Retained A', status: 'stale' };
+  const b = { sessionId: 'sub_new_b', role: 'New B', status: 'running' };
+  let status = { ok: true, active: [], recent: [a] };
+  let openedId;
+  const effects = [];
+  const cleanups = [];
+  const ui = createPanelHarness(null, { enabled: true, externalSubagents: true }, {
+    useEffect: effect => effects.push(effect),
+    externalWorkers: () => status,
+    getExternalWorkerStatus: async () => status,
+    clearExternalWorkers: async () => status,
+    openExternalSubagent: id => { openedId = id; }
+  });
+  t.after(() => cleanups.reverse().forEach(cleanup => cleanup()));
+  const flushEffects = () => {
+    for (const effect of effects.splice(0)) {
+      const cleanup = effect();
+      if (typeof cleanup === 'function') cleanups.push(cleanup);
+    }
+  };
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  ui.find(ui.renderOverviewExternalWorkers(), 'agy-external-overview-clear').props.onClick();
+  await tick();
+
+  status = { ...status, active: [b] };
+  ui.renderOverviewExternalWorkers();
+  flushEffects();
+  await tick();
+  ui.find(ui.renderOverviewExternalWorkers(), `agy-external-worker-row-${b.sessionId}`).props.onClick();
+  assert.equal(openedId, b.sessionId);
+  effects.length = 0;
+
+  const workspace = () => ui.renderSubagentWorkspace({ initialSessionId: openedId });
+  assert.equal(ui.find(workspace(), `agy-subws-side-row-${b.sessionId}`).props['data-active'], 'true');
+  flushEffects();
+  assert.equal(ui.find(workspace(), `agy-subws-side-row-${b.sessionId}`).props['data-active'], 'true');
+});
+
+test('Subagent drawer isolates manual tool groups across sessions with NativeK0 and details', () => {
+  for (const native of [true, false]) {
+    const a = { sessionId: 'sub_ui_a', role: 'Worker A', status: 'running' };
+    const b = { sessionId: 'sub_ui_b', role: 'Worker B', status: 'running' };
+    const nativeGroups = new Map();
+    const MockK0 = ({ key, dataTestId, defaultExpanded, isActive, trigger, children }) => {
+      let group = nativeGroups.get(dataTestId);
+      if (!group || group.key !== key) {
+        group = { key, open: defaultExpanded };
+        nativeGroups.set(dataTestId, group);
+      }
+      return {
+        type: 'native-k0',
+        props: { 'data-testid': dataTestId, 'aria-expanded': group.open, isActive, onClick: () => { group.open = !group.open; } },
+        children: [trigger(group.open), group.open && children]
+      };
+    };
+    const ui = createPanelHarness(null, { enabled: true, language: 'zh-CN', externalSubagents: true }, {
+      ...(native ? { bindings: { k0: MockK0 }, k0: MockK0 } : {}),
+      externalWorkers: () => ({ active: [a, b], recent: [] }),
+      externalWorkerDetail: sid => ({ ...(sid === a.sessionId ? a : b), turns: [{
+        id: 'same-turn', status: 'running', steps: [
+          { toolCalls: [{ name: 'run_command', status: 'running', ok: null }, { name: 'read_file', ok: false }] },
+          { thinking: 'Streaming the next step' }
+        ]
+      }] })
+    });
+    const render = () => ui.renderSubagentWorkspace({ initialSessionId: a.sessionId });
+    const toggle = tree => ui.find(tree, 'agy-subws-tool-group-toggle-0-tg-0');
+    const click = node => node.props.onClick({ preventDefault() {} });
+    const switchTo = (tree, role) => {
+      const sidebar = ui.find(tree, 'agy-subws-sidebar');
+      return click(ui.findAll(sidebar, n => typeof n.props?.onClick === 'function' && ui.collectText(n).includes(role))[0]);
+    };
+
+    let tree = render();
+    assert.equal(toggle(tree).props['aria-expanded'], true);
+    const list = ui.find(tree, 'agy-subws-tool-group-list-0-tg-0');
+    assert.ok(ui.find(list, 'agy-subws-thinking-toggle-0-1'), 'streaming thinking stays in the active tool group');
+    const row = ui.find(list, 'agy-subws-tool-0-0-0');
+    assert.notEqual(row.props['data-ok'], 'false');
+    const icons = ui.findAll(row, n => n.type === 'icon');
+    assert.deepEqual(icons.map(n => n.props.name), ['progress_activity']);
+    assert.equal(icons[0].props.style.color, 'var(--muted-foreground)');
+    const failed = ui.find(list, 'agy-subws-tool-0-0-1');
+    assert.equal(failed.props['data-ok'], 'false');
+    assert.equal(ui.findAll(failed, n => n.type === 'icon')[0].props.name, 'error');
+
+    click(toggle(tree));
+    tree = render();
+    assert.equal(toggle(tree).props['aria-expanded'], false, 'manual collapse in A takes effect');
+    switchTo(tree, b.role);
+    tree = render();
+    assert.equal(toggle(tree).props['aria-expanded'], true, `A must not collapse B (${native ? 'NativeK0' : 'details'})`);
+    switchTo(tree, a.role);
+    assert.equal(toggle(render()).props['aria-expanded'], true, 'A also starts fresh when reselected');
+    ui.unmountComponent('subagent-workspace');
+  }
+});
+
+test('per-session Overview clear and LRU detail cache isolate conversations cleanly while syncing shared Overview and Docked clear state', async t => {
+  let currentConvId = 'conv-a';
+  const aLive = { sessionId: 'sub_a_live', parentConversationId: 'conv-a', role: 'A Live', status: 'running' };
+  const aDone = { sessionId: 'sub_a_done', parentConversationId: 'conv-a', role: 'A Done', status: 'completed' };
+  const cDone = { sessionId: 'sub_c_done', parentConversationId: 'conv-c', role: 'C Done', status: 'completed' };
+  const clearPayloads = [];
+  const detailReqs = [];
+  let clearResult = { ok: false, error: 'Disk locked' };
+  const effects = [];
+  let queued = [];
+  const ui = createPanelHarness(null, { enabled: true, language: 'zh-CN', externalSubagents: true }, {
+    state: () => ({ conversationId: currentConvId }),
+    useEffect: (effect, deps) => queued.push({ effect, deps }),
+    externalWorkers: () => ({
+      active: [aLive],
+      recent: [aDone, cDone],
+      totalActiveCount: 1,
+      totalRecentCount: 2
+    }),
+    getExternalWorkerDetail: sid => new Promise(resolve => { detailReqs.push({ sid, resolve }); }),
+    clearExternalWorkers: async opts => {
+      clearPayloads.push(opts ? { ...opts } : {});
+      return clearResult;
+    }
+  });
+  t.after(() => effects.forEach(entry => entry.cleanup?.()));
+  const flush = () => {
+    queued.forEach(({ effect, deps }, i) => {
+      const prev = effects[i];
+      if (deps && prev?.deps?.length === deps.length && deps.every((dep, j) => Object.is(dep, prev.deps[j]))) return;
+      prev?.cleanup?.();
+      effects[i] = { deps, cleanup: effect() };
+    });
+    queued = [];
+  };
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+
+  // Warm LRU detail cache for conv-c worker first
+  currentConvId = 'conv-c';
+  ui.renderSubagentWorkspace({ initialSessionId: cDone.sessionId, conversationId: 'conv-c', mode: 'docked' });
+  flush();
+  assert.equal(detailReqs.at(-1)?.sid, cDone.sessionId);
+  detailReqs.at(-1).resolve({ ok: true, session: { ...cDone, turns: [{ prompt: 'Cached C Prompt', steps: [] }] } });
+  await tick();
+
+  // Switch to conv-a: Overview and Docked pane share scoped clear button & error state even while aLive is running
+  currentConvId = 'conv-a';
+  const ovA = ui.renderOverviewExternalWorkers();
+  const dockA = ui.renderSubagentWorkspace({ initialSessionId: aLive.sessionId, conversationId: 'conv-a', mode: 'docked' });
+  assert.ok(ui.find(ovA, 'agy-external-overview-clear'), 'Overview shows clear button for conv-a even while aLive is running');
+  assert.ok(ui.find(dockA, 'agy-subws-clear'), 'Docked pane shows clear button for conv-a even while aLive is running');
+
+  // Failed clear surfaces shared error in conv-a Overview + Docked, but does NOT bleed into conv-c
+  ui.find(ovA, 'agy-external-overview-clear').props.onClick();
+  await tick();
+  assert.deepEqual(clearPayloads.at(-1), { conversationId: 'conv-a' });
+  assert.ok(ui.find(ui.renderOverviewExternalWorkers(), 'agy-external-overview-clear-error'));
+  assert.ok(ui.find(ui.renderSubagentWorkspace({ initialSessionId: aLive.sessionId, conversationId: 'conv-a', mode: 'docked' }), 'agy-subws-clear-error'));
+  currentConvId = 'conv-c';
+  assert.equal(ui.find(ui.renderOverviewExternalWorkers(), 'agy-external-overview-clear-error'), null, 'conv-a clear error must not bleed into conv-c');
+
+  // Successful scoped clear in conv-a keeps aLive selected, clears aDone, and leaves conv-c's cached LRU detail warm!
+  currentConvId = 'conv-a';
+  clearResult = { ok: true, active: [aLive], recent: [] };
+  ui.find(ui.renderOverviewExternalWorkers(), 'agy-external-overview-clear').props.onClick();
+  await tick();
+  const ovAfter = ui.renderOverviewExternalWorkers();
+  const dockAfter = ui.renderSubagentWorkspace({ initialSessionId: aLive.sessionId, conversationId: 'conv-a', mode: 'docked' });
+  assert.equal(ui.find(ovAfter, 'agy-external-worker-row-sub_a_done'), null);
+  assert.ok(ui.find(ovAfter, 'agy-external-worker-row-sub_a_live'));
+  assert.equal(ui.find(dockAfter, 'agy-subws-side-row-sub_a_done'), null);
+  assert.equal(ui.find(dockAfter, 'agy-subws-side-row-sub_a_live').props['data-active'], 'true');
+
+  // Switching back to conv-c immediately renders Cached C Prompt from LRU cache without loading flash
+  currentConvId = 'conv-c';
+  const dockC = ui.renderSubagentWorkspace({ initialSessionId: cDone.sessionId, conversationId: 'conv-c', mode: 'docked' });
+  assert.equal(ui.collectText(ui.find(dockC, 'agy-subws-prompt-0')), 'Cached C Prompt', 'Clearing conv-a must not evict conv-c cached detail');
+  assert.equal(ui.find(dockC, 'agy-subws-loading'), null);
+});
+
+test('Scoped panels open unattributed session details and all-conversation history can clear them', async () => {
+  const workerA = { sessionId: 'sub_scoped_a', parentConversationId: 'conv-a', role: 'Scoped A', status: 'completed', turns: [{ prompt: 'Scoped A prompt', steps: [] }] };
+  const workerLegacy = { sessionId: 'sub_legacy_unscoped', role: 'Legacy Unscoped', status: 'completed', turns: [{ prompt: 'Legacy prompt', steps: [] }] };
+  const clearCalls = [];
+  let legacyCleared = false;
+  const runEffects = [];
+
+  const ui = createPanelHarness(null, { enabled: true, language: 'zh-CN', externalSubagents: true }, {
+    state: () => ({ conversationId: 'conv-a', contextWindow: { maxTokens: 200000 } }),
+    useEffect: fn => runEffects.push(fn),
+    // Simulate a server-scoped seed whose conversationId matches 'conv-a' yet contains an unscoped legacy record
+    externalWorkers: () => ({
+      conversationId: 'conv-a',
+      active: [],
+      recent: legacyCleared ? [workerA] : [workerA, workerLegacy],
+      totalActiveCount: 0,
+      totalRecentCount: legacyCleared ? 1 : 2
+    }),
+    externalWorkerDetail: id => (id === workerA.sessionId ? workerA : id === workerLegacy.sessionId ? workerLegacy : null),
+    getExternalWorkerStatus: async opts => {
+      const cid = String(opts?.conversationId || '').trim();
+      const recent = legacyCleared ? [workerA] : [workerA, workerLegacy];
+      return cid
+        ? { ok: true, conversationId: cid, active: [], recent, totalActiveCount: 0, totalRecentCount: recent.length }
+        : { ok: true, active: [], recent, totalActiveCount: 0, totalRecentCount: recent.length };
+    },
+    clearExternalWorkers: async opts => {
+      clearCalls.push(opts ? { ...opts } : {});
+      if (!opts?.conversationId) legacyCleared = true;
+      return { ok: true, clearedCount: 1, active: [], recent: [] };
+    }
+  });
+
+  // A scoped response can contain an unattributed session without assigning it to the conversation.
+  const ovTree = ui.renderOverviewExternalWorkers();
+  assert.ok(ui.find(ovTree, 'agy-external-worker-row-sub_scoped_a'));
+  const overviewGroup = ui.find(ovTree, 'agy-external-overview-unattributed');
+  assert.match(ui.collectText(overviewGroup), /未归属/);
+  assert.ok(ui.find(overviewGroup, 'agy-external-worker-row-sub_legacy_unscoped'));
+
+  let dockedTree = ui.renderDockedSubagentPane({ initialSessionId: 'sub_legacy_unscoped', conversationId: 'conv-a' });
+  const scopedSide = ui.find(dockedTree, 'agy-subws-sidebar');
+  assert.ok(ui.find(scopedSide, 'agy-subws-side-row-sub_scoped_a'));
+  assert.ok(ui.find(ui.find(scopedSide, 'agy-subws-group-unattributed'), 'agy-subws-side-row-sub_legacy_unscoped'));
+  assert.equal(ui.collectText(ui.find(dockedTree, 'agy-subws-prompt-0')), 'Legacy prompt');
+
+  // 3. Switching to "全部会话" shows legacy unscoped record cleanly and clears it via unscoped clearExternalWorkers()
+  ui.find(scopedSide, 'agy-subws-scope-all').props.onClick();
+  dockedTree = ui.renderDockedSubagentPane({ initialSessionId: 'sub_legacy_unscoped', conversationId: 'conv-a' });
+  const allSide = ui.find(dockedTree, 'agy-subws-sidebar');
+  assert.ok(ui.find(allSide, 'agy-subws-side-row-sub_scoped_a'));
+  assert.ok(ui.find(allSide, 'agy-subws-side-row-sub_legacy_unscoped'));
+  assert.equal(ui.collectText(ui.find(dockedTree, 'agy-subws-prompt-0')), 'Legacy prompt');
+
+  ui.find(allSide, 'agy-subws-clear').props.onClick();
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(clearCalls.at(-1), {}, 'Clearing in All conversations scope sends unscoped clear request');
+});
+
+test('Issue #225: unified Settings typography keeps sub-settings and slider labels at 13px/400 (never heavier than native UP rows) with clean spacing and zero raw numeric font-weight', () => {
+  const panelsSrc = readFileSync(new URL('../lib/native-panels.js', import.meta.url), 'utf8');
+  const styleStart = panelsSrc.indexOf('style.textContent=`');
+  const styleEnd = panelsSrc.indexOf('`;document.head.append(style);', styleStart);
+  assert.ok(styleStart > 0 && styleEnd > styleStart, 'Expected panel CSS block');
+  const css = panelsSrc.slice(styleStart, styleEnd);
+
+  const extractRule = selector => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const match = css.match(new RegExp(`(?:^|[}\\n\\s])${escaped}\\{([^}]*)\\}`));
+    assert.ok(match, `Expected CSS rule for ${selector}`);
+    return match[1];
+  };
+
+  // Page title & section headings scale
+  const h1Rule = extractRule('.pt-header h1');
+  assert.match(h1Rule, /font-size:20px/);
+  assert.match(h1Rule, /font-weight:var\(--agy-fw-semibold,600\)/);
+  assert.match(h1Rule, /line-height:1\.25/);
+
+  const pageSecRule = extractRule('.pt-page h3,.pt-section-title');
+  assert.match(pageSecRule, /font-size:15px/);
+  assert.match(pageSecRule, /font-weight:var\(--agy-fw-semibold,600\)!important/);
+  assert.match(pageSecRule, /line-height:1\.35/);
+
+  const qpSecRule = extractRule('.pt-qp h3,.pt-qp .pt-section-title');
+  assert.match(qpSecRule, /font-size:14px/);
+  assert.match(qpSecRule, /font-weight:var\(--agy-fw-semibold,600\)!important/);
+  assert.match(qpSecRule, /line-height:1\.35/);
+
+  // Sub-settings, proxy/sync/modal field labels, and slider labels MUST use 13px / var(--agy-fw-normal,400) / line-height:1.45 / var(--foreground)
+  for (const sel of ['.pt-bubble-title', '.pt-proxy-field-label', '.pt-bubble-strength-label']) {
+    const rule = extractRule(sel);
+    assert.match(rule, /font-size:13px/, `${sel} must be 13px`);
+    assert.match(rule, /font-weight:var\(--agy-fw-normal,400\)/, `${sel} must use --agy-fw-normal,400`);
+    assert.doesNotMatch(rule, /agy-fw-(?:medium|semibold|bold)|(?:500|600|700)/, `${sel} must never be heavier than native UP rows`);
+    assert.match(rule, /line-height:1\.45/, `${sel} must use line-height:1.45`);
+    assert.match(rule, /color:var\(--foreground\)/, `${sel} must use var(--foreground)`);
+  }
+
+  // Descriptions & meta spacing inside sub-drawers / proxy panels
+  const metaRule = extractRule('.pt-bubble-meta');
+  assert.match(metaRule, /gap:4px/);
+
+  const descRule = extractRule('.pt-bubble-panel .pt-muted,.pt-bubble-meta .pt-muted,.pt-proxy-fields .pt-muted');
+  assert.match(descRule, /font-size:12px/);
+  assert.match(descRule, /font-weight:var\(--agy-fw-normal,400\)/);
+  assert.match(descRule, /line-height:1\.5/);
+  assert.match(descRule, /color:var\(--muted-foreground\)/);
+
+  // Slider sub-row divider keeps full 10px top spacing and selected chips never outweigh sibling sub-row labels
+  assert.match(extractRule('.pt-bubble-strength-row.pt-beam-subrow'), /padding-top:10px/);
+  assert.doesNotMatch(extractRule('.pt-bubble-pill[aria-pressed=true]'), /font-weight:var\(--agy-fw-(?:medium|semibold|bold)/);
+
+  // Card headings, provider/account names, table headers, modal titles, and strong tags follow unified weights with zero raw numeric font-weight
+  assert.match(extractRule('.pt-card-head h2'), /font-size:14px;font-weight:var\(--agy-fw-medium,500\);line-height:1\.35/);
+  assert.match(extractRule('.pt-provider-name'), /font-size:14px;font-weight:var\(--agy-fw-medium,500\);line-height:1\.4/);
+  assert.match(extractRule('.pt-acct-cell-name'), /font-weight:var\(--agy-fw-medium,500\);font-size:13px;line-height:1\.4/);
+  assert.match(extractRule('.pt-acct-table th'), /font-size:12px;color:var\(--muted-foreground\);font-weight:var\(--agy-fw-normal,400\)/);
+  assert.match(extractRule('.pt-acct-chip-meta strong'), /font-weight:var\(--agy-fw-medium,500\)/);
+  assert.match(extractRule('.pt-provider-modal-title'), /font-size:15px;font-weight:var\(--agy-fw-semibold,600\);line-height:1\.35/);
+  assert.match(extractRule('.pt-perm-title'), /font-size:13px;line-height:1\.4;font-weight:var\(--agy-fw-medium,500\)/);
+
+  // Zero raw numeric font-weight declarations and zero forbidden separator dots
+  assert.equal(/font-weight\s*:\s*(?:100|200|300|400|500|600|700|800|900)(?=[;}!])/.test(panelsSrc), false);
+  assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(panelsSrc), false);
+
+  // Render Settings with bubble, beam, and proxy panels active to confirm live JSX classes align with unified rules
+  const ui = createPanelHarness(null, {
+    enabled: true,
+    language: 'zh-CN',
+    userBubbleTint: true,
+    composerWorkingBeam: true,
+    proxyEnabled: true
+  });
+  let tree = ui.renderSettings();
+  const bubblePanel = ui.find(tree, 'agy-setting-row-userBubbleColor');
+  assert.ok(bubblePanel);
+  assert.equal(ui.findAll(bubblePanel, n => n.props?.className === 'pt-bubble-title').length, 1);
+  assert.equal(ui.findAll(bubblePanel, n => n.props?.className === 'pt-bubble-strength-label').length, 1);
+
+  ui.find(tree, 'agy-settings-cat-accounts').props.onClick();
+  tree = ui.renderSettings();
+  assert.ok(ui.findAll(tree, n => n.props?.className === 'pt-proxy-field-label').length >= 2);
+});
+
+test('createAccountsStore preserves availableModels across reload for auto-switch capability filtering', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-accounts-models-'));
+  try {
+    const vault = createFakeVault({ 'gemini:antigravity': 'token-A' });
+    const store1 = createAccountsStore(dir, { vault });
+    store1.syncActive({
+      email: 'alpha@example.com',
+      name: 'Alpha',
+      tier: { id: 'g1-pro-tier', name: 'Google AI Pro' },
+      availableModels: ['Gemini 4 Carbon (High)', 'Claude Opus 5.5', 'Gemini 4 Carbon (High)']
+    });
+
+    // Reload from disk via a fresh store instance
+    const store2 = createAccountsStore(dir, { vault });
+    const listed = store2.list();
+    assert.equal(listed.accounts.length, 1);
+    assert.deepEqual(listed.accounts[0].availableModels, ['Gemini 4 Carbon (High)', 'Claude Opus 5.5']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Issue #250: resolveModelQuotaGroup, strict target group matching, and autoSwitchQuotaGroup ranking work across any/active/gemini/claude', async () => {
+  const { rankAutoSwitchCandidates } = await import('../lib/account-helpers.mjs');
+  const now = 1_700_000_000_000;
+
+  // 1. resolveModelQuotaGroup maps Gemini, Claude/GPT/OpenAI/3p, and Argon accurately
+  assert.equal(resolveModelQuotaGroup('Gemini 4 Neon (High)'), 'gemini');
+  assert.equal(resolveModelQuotaGroup('Orchestrator (Gemini 4 Carbon)'), 'gemini');
+  assert.equal(resolveModelQuotaGroup('Orchestrator'), 'gemini');
+  assert.equal(resolveModelQuotaGroup('Claude Opus 5.5'), 'claude');
+  assert.equal(resolveModelQuotaGroup('Orchestrator (Claude Sonnet 4.6)'), 'claude');
+  assert.equal(resolveModelQuotaGroup('GPT-5.4'), 'claude');
+  assert.equal(resolveModelQuotaGroup('OpenAI o3'), 'claude');
+  assert.equal(resolveModelQuotaGroup('3p-5h'), 'claude');
+  assert.equal(resolveModelQuotaGroup('Gemini 4 Argon'), 'argon');
+  assert.equal(resolveModelQuotaGroup('Gemini 4 Argon', [{ displayName: 'Gemini Models' }, { displayName: 'Gemini 4 Argon' }]), 'argon');
+  assert.equal(resolveModelQuotaGroup('Gemini 4 Argon', [{ displayName: 'Gemini Models' }, { displayName: 'Claude and GPT models' }]), 'gemini');
+  assert.equal(resolveModelQuotaGroup(''), '');
+  assert.equal(resolveModelQuotaGroup('Unknown Custom Model'), '');
+
+  const claudeOnlyAcct = {
+    id: 'claude-only', email: 'claude@example.com', disabled: false, hasCredential: true,
+    tier: { id: 'g1-pro-tier', name: 'Google AI Pro' },
+    availableModels: ['Claude Opus 5.5'],
+    groups: [
+      { displayName: 'Claude and GPT models', buckets: [{ bucketId: '3p-5h', window: '5h', remainingFraction: 1, resetTimeMs: null }] }
+    ]
+  };
+  const geminiOnlyAcct = {
+    id: 'gemini-only', email: 'gemini@example.com', disabled: false, hasCredential: true,
+    tier: { id: 'g1-pro-tier', name: 'Google AI Pro' },
+    availableModels: ['Gemini 4 Neon (High)'],
+    groups: [
+      { displayName: 'Gemini Models', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.85, resetTimeMs: now + 3600_000 }] }
+    ]
+  };
+  const geminiDepletedClaudeFull = {
+    id: 'g0-c100', email: 'g0c100@example.com', disabled: false, hasCredential: true,
+    tier: { id: 'g1-pro-tier', name: 'Google AI Pro' },
+    availableModels: ['Gemini 4 Neon (High)', 'Claude Opus 5.5'],
+    groups: [
+      { displayName: 'Gemini Models', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.02, resetTimeMs: now + 3600_000 }] },
+      { displayName: 'Claude and GPT models', buckets: [{ bucketId: '3p-5h', window: '5h', remainingFraction: 0.95, resetTimeMs: now + 3600_000 }] }
+    ]
+  };
+  const geminiFullClaudeDepleted = {
+    id: 'g90-c0', email: 'g90c0@example.com', disabled: false, hasCredential: true,
+    tier: { id: 'g1-pro-tier', name: 'Google AI Pro' },
+    availableModels: ['Gemini 4 Neon (High)', 'Claude Opus 5.5'],
+    groups: [
+      { displayName: 'Gemini Models', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.9, resetTimeMs: now + 3600_000 }] },
+      { displayName: 'Claude and GPT models', buckets: [{ bucketId: '3p-5h', window: '5h', remainingFraction: 0.01, resetTimeMs: now + 3600_000 }] }
+    ]
+  };
+  const unsyncedFresh = {
+    id: 'fresh-unsynced', email: 'fresh@example.com', disabled: false, hasCredential: true,
+    tier: { id: 'g1-pro-tier', name: 'Google AI Pro' },
+    groups: []
+  };
+
+  // 2. Bug fix: explicit depletedGroupKey MUST NOT silently fall back to summary.groups[0] when missing that group
+  const strictGemini = rankAutoSwitchCandidates([claudeOnlyAcct, unsyncedFresh], 'active', 'gemini', now, 0.05);
+  assert.deepEqual(strictGemini.map(r => r.acct.id), ['fresh-unsynced']);
+
+  // 3. autoSwitchQuotaGroup === 'gemini' ranks strictly on Gemini even when activeModel is Claude!
+  const geminiMode = rankAutoSwitchCandidates(
+    [claudeOnlyAcct, geminiOnlyAcct, geminiDepletedClaudeFull, geminiFullClaudeDepleted],
+    'active',
+    'gemini',
+    now,
+    0.05,
+    { activeModel: 'Claude Opus 5.5', autoSwitchQuotaGroup: 'gemini' }
+  );
+  assert.deepEqual(geminiMode.map(r => r.acct.id), ['g90-c0', 'gemini-only']);
+
+  // 4. autoSwitchQuotaGroup === 'claude' ranks strictly on Claude even when activeModel is Gemini!
+  const claudeMode = rankAutoSwitchCandidates(
+    [claudeOnlyAcct, geminiOnlyAcct, geminiDepletedClaudeFull, geminiFullClaudeDepleted],
+    'active',
+    'claude',
+    now,
+    0.05,
+    { activeModel: 'Gemini 4 Neon (High)', autoSwitchQuotaGroup: 'claude' }
+  );
+  assert.deepEqual(claudeMode.map(r => r.acct.id), ['claude-only', 'g0-c100']);
+
+  // 5. autoSwitchQuotaGroup === 'active' derives target group from activeModel and enforces model compatibility
+  const activeClaude = rankAutoSwitchCandidates(
+    [claudeOnlyAcct, geminiOnlyAcct, geminiDepletedClaudeFull, geminiFullClaudeDepleted],
+    'active',
+    '',
+    now,
+    0.05,
+    { activeModel: 'Claude Opus 5.5', autoSwitchQuotaGroup: 'active' }
+  );
+  assert.deepEqual(activeClaude.map(r => r.acct.id), ['claude-only', 'g0-c100']);
+
+  const activeGemini = rankAutoSwitchCandidates(
+    [claudeOnlyAcct, geminiOnlyAcct, geminiDepletedClaudeFull, geminiFullClaudeDepleted],
+    'active',
+    '',
+    now,
+    0.05,
+    { activeModel: 'Gemini 4 Neon (High)', autoSwitchQuotaGroup: 'active' }
+  );
+  assert.deepEqual(activeGemini.map(r => r.acct.id), ['g90-c0', 'gemini-only']);
+
+  // 6. createAccountsStore.pickAutoSwitch threads autoSwitchQuotaGroup through to rankAutoSwitchCandidates
+  const dir = mkdtempSync(join(tmpdir(), 'agy-accounts-qgroup-'));
+  try {
+    const vault = createFakeVault({ 'gemini:antigravity': 'token-A' });
+    const store = createAccountsStore(dir, { now: () => now, vault });
+    store.syncActive({
+      email: 'alpha@example.com',
+      name: 'Alpha',
+      tier: { id: 'g1-pro-tier', name: 'Google AI Pro' },
+      groups: [
+        { displayName: 'Gemini Models', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0, resetTimeMs: now + 3600_000 }] },
+        { displayName: 'Claude and GPT models', buckets: [{ bucketId: '3p-5h', window: '5h', remainingFraction: 0.9, resetTimeMs: now + 3600_000 }] }
+      ]
+    });
+    vault.slots.set('gemini:antigravity', 'token-B');
+    store.syncActive({
+      email: 'beta@example.com',
+      name: 'Beta',
+      tier: { id: 'g1-pro-tier', name: 'Google AI Pro' },
+      availableModels: ['Gemini 4 Neon (High)'],
+      groups: [
+        { displayName: 'Gemini Models', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.9, resetTimeMs: now + 3600_000 }] }
+      ]
+    });
+    vault.slots.set('gemini:antigravity', 'token-A');
+    store.syncActive({
+      email: 'alpha@example.com',
+      name: 'Alpha',
+      tier: { id: 'g1-pro-tier', name: 'Google AI Pro' },
+      groups: [
+        { displayName: 'Gemini Models', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0, resetTimeMs: now + 3600_000 }] },
+        { displayName: 'Claude and GPT models', buckets: [{ bucketId: '3p-5h', window: '5h', remainingFraction: 0.9, resetTimeMs: now + 3600_000 }] }
+      ]
+    });
+    const pickedGemini = store.pickAutoSwitch('gemini', { activeModel: 'Claude Opus 5.5', autoSwitchQuotaGroup: 'gemini' });
+    assert.equal(pickedGemini.candidate?.email, 'beta@example.com');
+    const pickedClaude = store.pickAutoSwitch('claude', { activeModel: 'Gemini 4 Neon (High)', autoSwitchQuotaGroup: 'claude' });
+    assert.equal(pickedClaude.candidate, null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Issue #250: Settings renders autoSwitchQuotaGroup sub-row conditionally under autoSwitchAccount, indexes search keywords, and Quotas toolbar tooltip reflects non-default filter', () => {
+  const changes = [];
+  const accountsData = {
+    activeId: 'acct-a',
+    vaultSupported: true,
+    accounts: [
+      { id: 'acct-a', email: 'alpha@example.com', name: 'Alpha', hasCredential: true, disabled: false, groups: [] }
+    ]
+  };
+  const ui = createPanelHarness(accountsData, { enabled: true, language: 'zh-CN', multiAccount: true, autoSwitchAccount: false, autoSwitchQuotaGroup: 'any' }, {
+    onChange: patch => changes.push({ ...patch })
+  });
+
+  // 1. Navigate to Accounts tab in Settings: sub-row hidden when autoSwitchAccount is false
+  let tree = ui.renderSettings();
+  ui.find(tree, 'agy-settings-cat-accounts').props.onClick();
+  tree = ui.renderSettings();
+  const toggleSwitch = ui.find(tree, 'agy-setting-autoSwitchAccount');
+  assert.ok(toggleSwitch);
+  assert.equal(ui.find(tree, 'agy-setting-row-autoSwitchQuotaGroup'), null);
+
+  // 2. Enable autoSwitchAccount -> sub-row renders with pt-bubble-panel, pt-bubble-title, and 4-option Select
+  toggleSwitch.props.onCheckedChange(true);
+  assert.deepEqual(changes.at(-1), { autoSwitchAccount: true });
+  tree = ui.renderSettings();
+  const drawer = ui.find(tree, 'agy-setting-row-autoSwitchQuotaGroup');
+  const selectEl = ui.find(tree, 'agy-setting-autoSwitchQuotaGroup');
+  assert.ok(drawer && selectEl);
+  assert.equal(drawer.props.className, 'pt-bubble-panel');
+  assert.equal(ui.findAll(drawer, n => n.props?.className === 'pt-bubble-title').length, 1);
+  const drawerText = ui.collectText(drawer);
+  assert.ok(drawerText.includes('触发额度分组'));
+  assert.ok(drawerText.includes('控制哪组 5 小时或周额度耗尽时触发自动切号'));
+  assert.ok(ui.find(tree, 'agy-setting-autoSwitchQuotaGroup-any'));
+  assert.ok(ui.find(tree, 'agy-setting-autoSwitchQuotaGroup-active'));
+  assert.ok(ui.find(tree, 'agy-setting-autoSwitchQuotaGroup-gemini'));
+  assert.ok(ui.find(tree, 'agy-setting-autoSwitchQuotaGroup-claude'));
+  assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(drawerText), false);
+
+  // Changing dropdown updates autoSwitchQuotaGroup
+  ui.find(tree, 'agy-setting-autoSwitchQuotaGroup-gemini').props.onClick();
+  assert.deepEqual(changes.at(-1), { autoSwitchQuotaGroup: 'gemini' });
+
+  // 3. Quotas toolbar tooltip omits group suffix on default 'any' and shows localized suffix on non-default
+  let quotasTree = ui.renderQuotas();
+  const autoCtrl = ui.find(quotasTree, 'agy-autoswitch-control');
+  assert.ok(autoCtrl);
+  assert.ok(autoCtrl.props['data-pt-tip'].includes('触发额度分组: 仅 Gemini 额度'));
+  assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(autoCtrl.props['data-pt-tip']), false);
+
+  const defaultQuotasUi = createPanelHarness(accountsData, { enabled: true, language: 'zh-CN', multiAccount: true, autoSwitchAccount: true, autoSwitchQuotaGroup: 'any' });
+  const defaultCtrl = defaultQuotasUi.find(defaultQuotasUi.renderQuotas(), 'agy-autoswitch-control');
+  assert.ok(defaultCtrl);
+  assert.equal(defaultCtrl.props['data-pt-tip'].includes('触发额度分组'), false);
+
+  // 4. English Settings + cross-category search discovery + English Quotas tooltip
+  const enUi = createPanelHarness(accountsData, { enabled: true, language: 'en', multiAccount: true, autoSwitchAccount: true, autoSwitchQuotaGroup: 'active' });
+  let enTree = enUi.renderSettings();
+  enUi.find(enTree, 'agy-settings-search').props.onChange({ target: { value: 'Trigger quota group' } });
+  enTree = enUi.renderSettings();
+  const enDrawer = enUi.find(enTree, 'agy-setting-row-autoSwitchQuotaGroup');
+  assert.ok(enDrawer);
+  const enDrawerText = enUi.collectText(enDrawer);
+  assert.ok(enDrawerText.includes('Trigger quota group'));
+  assert.ok(enDrawerText.includes('Follow active model group'));
+  assert.equal(/[\u4e00-\u9fff]/.test(enDrawerText), false);
+  assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(enDrawerText), false);
+
+  const enCtrl = enUi.find(enUi.renderQuotas(), 'agy-autoswitch-control');
+  assert.ok(enCtrl.props['data-pt-tip'].includes('Trigger quota group: Follow active model group'));
+  assert.equal(/[\u4e00-\u9fff\u00b7\u2022\u2027\u30fb]/.test(enCtrl.props['data-pt-tip']), false);
+});
+
+test('PR #255: ExternalSubagentsSection preserves saved Codex effort, warns on unconfigured Codex model for non-degraded catalogs, and suppresses false positives on config-toml fallback', async () => {
+  const buildSettingsHarness = ({ language = 'zh-CN', workerTarget, savedEffort, codexCatalog }) => {
+    const runEffects = [];
+    const ui = createPanelHarness(
+      null,
+      {
+        enabled: true,
+        language,
+        externalSubagents: true,
+        externalWorkerTarget: workerTarget,
+        externalCodexEffort: savedEffort,
+        externalPermission: 'read-only'
+      },
+      {
+        useEffect: fn => runEffects.push(fn),
+        externalWorkers: () => ({ codex: codexCatalog, active: [], recent: [] }),
+        listExternalWorkers: async () => ({ ok: true, enabled: true, codex: codexCatalog, providers: [], activeWorkers: [], recentWorkers: [] }),
+        betaProviders: () => [],
+        betaProvidersList: async () => ({ ok: true, providers: [] })
+      }
+    );
+    let tree = ui.renderSettings();
+    ui.find(tree, 'agy-settings-cat-beta').props.onClick();
+    tree = ui.renderSettings();
+    for (const fn of runEffects.splice(0)) fn();
+    return { ui };
+  };
+
+  // 1. Non-degraded catalog ('app-server' & 'models-cache'): missing Codex model shows warning AND keeps saved effort visible
+  for (const catalogSource of ['app-server', 'models-cache']) {
+    const { ui } = buildSettingsHarness({
+      language: 'zh-CN',
+      workerTarget: 'codex::legacy-removed-model',
+      savedEffort: 'xhigh',
+      codexCatalog: {
+        available: true,
+        source: 'codex-cli',
+        catalogSource,
+        defaultModel: 'gpt-5.4',
+        defaultEffort: 'high',
+        models: [
+          { model: 'gpt-5.4', defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'medium', description: '' }, { reasoningEffort: 'high', description: '' }] }
+        ]
+      }
+    });
+    await new Promise(r => setImmediate(r));
+    const tree = ui.renderSettings();
+    const drawer = ui.find(tree, 'agy-setting-row-externalSubagentsOptions');
+    assert.ok(drawer, `${catalogSource}: drawer must render`);
+
+    const targetRow = ui.find(drawer, 'agy-setting-row-externalWorkerTarget');
+    const warning = ui.find(targetRow, 'agy-setting-externalWorkerTarget-warning');
+    assert.ok(warning, `${catalogSource}: unconfigured Codex model warning must render`);
+    const warningText = ui.collectText(warning);
+    assert.equal(warningText, '当前所选模型不在本机 Codex 已配置模型列表中，请重新选择或刷新目录。');
+    assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(warningText), false);
+
+    const effortRow = ui.find(drawer, 'agy-setting-row-externalCodexEffort');
+    assert.ok(effortRow, `${catalogSource}: saved Codex effort row must stay visible`);
+    assert.equal(ui.collectText(ui.find(effortRow, 'agy-setting-externalCodexEffort')).trim(), 'xhigh');
+    assert.ok(ui.find(effortRow, 'agy-setting-externalCodexEffort-xhigh')?.props.selected);
+    assert.ok(ui.find(effortRow, 'agy-setting-externalCodexEffort-high'));
+    assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(ui.collectText(drawer)), false);
+  }
+
+  // 1b. Deduplicates fallbackCodexEfforts when savedEffort === codexInfo.defaultEffort, and verifies English copy
+  {
+    const { ui } = buildSettingsHarness({
+      language: 'en',
+      workerTarget: 'codex::legacy-removed-model',
+      savedEffort: 'high',
+      codexCatalog: {
+        available: true,
+        source: 'codex-desktop',
+        catalogSource: 'app-server',
+        defaultModel: 'gpt-5.4',
+        defaultEffort: 'high',
+        models: [{ model: 'gpt-5.4', defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high', description: '' }] }]
+      }
+    });
+    await new Promise(r => setImmediate(r));
+    const drawer = ui.find(ui.renderSettings(), 'agy-setting-row-externalSubagentsOptions');
+    const warning = ui.find(drawer, 'agy-setting-externalWorkerTarget-warning');
+    assert.ok(warning);
+    assert.equal(ui.collectText(warning), 'Selected model is not in local configured Codex models; re-select or refresh catalog.');
+    const effortRow = ui.find(drawer, 'agy-setting-row-externalCodexEffort');
+    assert.ok(effortRow);
+    const highOpts = ui.findAll(effortRow, n => n.props?.['data-testid'] === 'agy-setting-externalCodexEffort-high');
+    assert.equal(highOpts.length, 1, 'fallbackCodexEfforts must deduplicate identical savedEffort and defaultEffort');
+    assert.equal(/[\u4e00-\u9fff\u00b7\u2022\u2027\u30fb]/.test(ui.collectText(drawer)), false);
+  }
+
+  // 2. Degraded 1-model fallback (catalogSource === 'config-toml'): NO false-positive warning, saved effort STILL preserved
+  {
+    const { ui } = buildSettingsHarness({
+      language: 'zh-CN',
+      workerTarget: 'codex::secondary-valid-model',
+      savedEffort: 'xhigh',
+      codexCatalog: {
+        available: true,
+        source: 'codex-cli',
+        catalogSource: 'config-toml',
+        defaultModel: 'gpt-5.4',
+        defaultEffort: 'medium',
+        models: [{ model: 'gpt-5.4', defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium', description: '' }] }]
+      }
+    });
+    await new Promise(r => setImmediate(r));
+    const drawer = ui.find(ui.renderSettings(), 'agy-setting-row-externalSubagentsOptions');
+    assert.ok(drawer);
+    assert.equal(ui.find(drawer, 'agy-setting-externalWorkerTarget-warning'), null, 'config-toml fallback must NOT show false-positive unconfigured warning');
+    const effortRow = ui.find(drawer, 'agy-setting-row-externalCodexEffort');
+    assert.ok(effortRow, 'Saved Codex effort must remain visible even under config-toml fallback');
+    assert.equal(ui.collectText(ui.find(effortRow, 'agy-setting-externalCodexEffort')).trim(), 'xhigh');
+    assert.ok(ui.find(effortRow, 'agy-setting-externalCodexEffort-xhigh')?.props.selected);
+    assert.ok(ui.find(effortRow, 'agy-setting-externalCodexEffort-medium'));
+  }
+
+  // 3. codex::default never triggers unconfigured warning even if defaultModel is absent from catalog
+  {
+    const { ui } = buildSettingsHarness({
+      language: 'zh-CN',
+      workerTarget: 'codex::default',
+      savedEffort: 'xhigh',
+      codexCatalog: {
+        available: true,
+        source: 'codex-cli',
+        catalogSource: 'app-server',
+        defaultModel: 'custom-unlisted',
+        defaultEffort: 'high',
+        models: [{ model: 'gpt-5.4', defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'high', description: '' }] }]
+      }
+    });
+    await new Promise(r => setImmediate(r));
+    const drawer = ui.find(ui.renderSettings(), 'agy-setting-row-externalSubagentsOptions');
+    assert.equal(ui.find(drawer, 'agy-setting-externalWorkerTarget-warning'), null, 'codex::default must never trigger unconfigured model warning');
+    const effortRow = ui.find(drawer, 'agy-setting-row-externalCodexEffort');
+    assert.ok(effortRow, 'codex::default retains saved Codex effort via fallbackCodexEfforts');
+    assert.equal(ui.collectText(ui.find(effortRow, 'agy-setting-externalCodexEffort')).trim(), 'xhigh');
+  }
+});
+
+test('PR #255: SubagentWorkspaceView merges live selectedSummary.phase while running and preserves selectedDetail phase otherwise', async () => {
+  let liveStatus = {
+    active: [{ sessionId: 'sub_phase_1', role: 'Live Worker', status: 'running', phase: 'tool', parentConversationId: 'conv-1' }],
+    recent: [],
+    totalActiveCount: 1,
+    totalRecentCount: 0
+  };
+  const detailRecord = {
+    sessionId: 'sub_phase_1',
+    parentConversationId: 'conv-1',
+    role: 'Live Worker',
+    status: 'running',
+    phase: 'starting',
+    turns: [{ prompt: 'Check live phase merge', steps: [] }]
+  };
+
+  const ui = createPanelHarness(null, { enabled: true, language: 'zh-CN', externalSubagents: true }, {
+    externalWorkers: () => liveStatus,
+    externalWorkerDetail: id => (id === 'sub_phase_1' ? detailRecord : null),
+    getExternalWorkerStatus: async () => ({ ok: true, ...liveStatus }),
+    getExternalWorkerDetail: async id => ({ ok: true, session: id === 'sub_phase_1' ? detailRecord : null })
+  });
+
+  // 1. Live summary phase ('tool') immediately overrides stale detail phase ('starting') while running
+  let wsTree = ui.renderSubagentWorkspace({ initialSessionId: 'sub_phase_1' });
+  assert.equal(ui.collectText(ui.find(wsTree, 'agy-subws-live-status')).trim(), '正在执行工具…');
+
+  // 2. Live summary phase updates to 'thinking' without detail cache refresh
+  liveStatus = {
+    ...liveStatus,
+    active: [{ sessionId: 'sub_phase_1', role: 'Live Worker', status: 'running', phase: 'thinking', parentConversationId: 'conv-1' }]
+  };
+  wsTree = ui.renderSubagentWorkspace({ initialSessionId: 'sub_phase_1' });
+  assert.equal(ui.collectText(ui.find(wsTree, 'agy-subws-live-status')).trim(), '正在思考…');
+
+  // 3. When running summary omits own 'phase' property, detail's phase ('starting') is preserved
+  liveStatus = {
+    ...liveStatus,
+    active: [{ sessionId: 'sub_phase_1', role: 'Live Worker', status: 'running', parentConversationId: 'conv-1' }]
+  };
+  wsTree = ui.renderSubagentWorkspace({ initialSessionId: 'sub_phase_1' });
+  assert.equal(ui.collectText(ui.find(wsTree, 'agy-subws-live-status')).trim(), '正在启动…');
+
+  // 4. Once completed, summary phase is ignored and live status banner hides
+  liveStatus = {
+    active: [],
+    recent: [{ sessionId: 'sub_phase_1', role: 'Live Worker', status: 'completed', phase: 'tool', parentConversationId: 'conv-1' }],
+    totalActiveCount: 0,
+    totalRecentCount: 1
+  };
+  wsTree = ui.renderSubagentWorkspace({ initialSessionId: 'sub_phase_1' });
+  assert.equal(ui.find(wsTree, 'agy-subws-live-status'), null);
+});
+
+test('Overview charts fix sub-dollar cost sparkline, yearly heatmap future/peak bounds, project unpriced/other/time tooltips, distribution empty/unknown model, and range summaries', () => {
+  const day = 86_400_000;
+  const now = Date.now();
+
+  // 1. Sub-dollar cost sparkline scales to peak instead of clamping max to 1, and USD donut tip is formatted cleanly
+  {
+    const ui = createPanelHarness(null, { overviewRange: '24h', language: 'zh-CN', currency: 'USD', pricingMode: 'standard' });
+    const dash = {
+      requests: [
+        { id: 'c1', conversationId: 'cv1', projectName: 'p1', projectPath: '/work/p1', timestampMs: now - 10_000, model: 'Gemini 4 Neon (High)', inputTokens: 1000, cacheReadTokens: 0, outputTokens: 200, ttftMs: 1200, streamingMs: 1000, durationMs: 2200, costUsd: 0.01, status: 'success' },
+        { id: 'c2', conversationId: 'cv1', projectName: 'p1', projectPath: '/work/p1', timestampMs: now - 5_000, model: 'Gemini 4 Neon (High)', inputTokens: 1000, cacheReadTokens: 0, outputTokens: 200, ttftMs: 3600, streamingMs: 1000, durationMs: 4600, costUsd: 0.02, status: 'success' }
+      ]
+    };
+    const tree = ui.renderOverview(dash);
+    const metrics = ui.findAll(tree, n => n.props?.className === 'pt-card pt-metric');
+    assert.equal(metrics.length, 3);
+    // Sub-dollar cost sparkline scales to peak (y=4) instead of clamping max to 1
+    const costPoly = ui.findAll(metrics[2], n => n.type === 'polyline')[0];
+    assert.ok(costPoly?.props?.points.includes(',4'), `Expected sub-dollar cost sparkline peak at y=4, got: ${costPoly?.props?.points}`);
+    // Donut cost total tooltip uses formatted currency rather than raw IEEE-754 String(0.01 + 0.02)
+    const costDonutTotal = ui.find(tree, 'agy-distribution-cost-total');
+    assert.equal(costDonutTotal.props['data-pt-tip'], '$0.03');
+  }
+
+  // 2. Range summary labels for yesterday and 24h are distinct and accurate
+  {
+    const uiYest = createPanelHarness(null, { overviewRange: 'yesterday', language: 'zh-CN' });
+    const yestTree = uiYest.renderOverview({ requests: [] });
+    const yestSummary = uiYest.collectText(uiYest.find(yestTree, 'agy-range-summary'));
+    assert.match(yestSummary, /00:00 - 24:00$/);
+    assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(yestSummary), false);
+
+    const ui24h = createPanelHarness(null, { overviewRange: '24h', language: 'zh-CN' });
+    const tree24h = ui24h.renderOverview({ requests: [] });
+    const summary24h = ui24h.collectText(ui24h.find(tree24h, 'agy-range-summary'));
+    assert.match(summary24h, /\d{2}:\d{2}\s*-\s*现在$/);
+    assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(summary24h), false);
+    assert.notEqual(yestSummary, summary24h);
+  }
+
+  // 3. Yearly heatmap (>=365d) stops at today (no future dates) and scales max using visible window only
+  {
+    const ui = createPanelHarness(null, { overviewRange: 'all', language: 'zh-CN' });
+    const todayDate = new Date(now);
+    const todayStart = new Date(todayDate.getFullYear(), todayDate.getMonth(), todayDate.getDate()).getTime();
+    const todayTs = Math.max(todayStart, now - 1000);
+    const pad2 = v => String(v).padStart(2, '0');
+    const todayKey = `${todayDate.getFullYear()}-${pad2(todayDate.getMonth() + 1)}-${pad2(todayDate.getDate())}`;
+    const dash = {
+      requests: [
+        // Huge spike 420 days ago (outside visible 365+dow window)
+        { id: 'old-huge', conversationId: 'c0', timestampMs: now - 420 * day, model: 'Gemini 4 Neon', inputTokens: 10_000_000, cacheReadTokens: 0, outputTokens: 1_000_000, costUsd: 50, status: 'success' },
+        // Moderate usage today
+        { id: 'today-mod', conversationId: 'c1', timestampMs: todayTs, model: 'Gemini 4 Neon', inputTokens: 10_000, cacheReadTokens: 0, outputTokens: 1_000, costUsd: 0.05, status: 'success' }
+      ]
+    };
+    const tree = ui.renderOverview(dash);
+    const grid = ui.find(tree, 'agy-usage-heatmap');
+    const cells = ui.findAll(grid, n => n.props?.className === 'pt-heat-cell');
+    const lastCell = cells[cells.length - 1];
+    assert.ok(lastCell.props['data-pt-tip'].startsWith(`${todayKey}:`), `Last yearly heatmap cell should be today (${todayKey}), got: ${lastCell.props['data-pt-tip']}`);
+    // Today's cell should be max opacity (1) rather than diluted by 420-day-old spike
+    assert.equal(lastCell.props.style?.opacity, 1);
+  }
+
+  // 4. ProjectUsage: unpriced cost shows '-', selecting 6th project highlights '__other__', and 7d bucket tips include HH:MM
+  {
+    const ui = createPanelHarness(null, { overviewRange: 'weeklyQuota', language: 'zh-CN' });
+    const reqs = Array.from({ length: 6 }, (_, i) => ({
+      id: `p-${i}`,
+      conversationId: `pc-${i}`,
+      projectName: `proj${i}`,
+      projectPath: `/work/proj${i}`,
+      timestampMs: now - (i + 1) * 3600_000,
+      model: 'Custom Unpriced Model',
+      inputTokens: (6 - i) * 1000,
+      cacheReadTokens: 0,
+      outputTokens: 100,
+      costUsd: null,
+      status: 'success'
+    }));
+    let tree = ui.renderOverview({ requests: reqs });
+    // Project 7d bucket tooltips include time (HH:MM) when stepMs < 1 day
+    const heatCells = ui.findAll(ui.find(tree, 'agy-project-row-0'), n => n.props?.className === 'pt-project-heat-cell');
+    assert.ok(heatCells.some(c => /\d{2}\/\d{2} \d{2}:\d{2} - \d{2}\/\d{2} \d{2}:\d{2}/.test(c.props['data-pt-tip'] || '')));
+    // Selecting 6th project (index 5, collapsed into __other__) keeps __other__ undimmed
+    ui.find(tree, 'agy-project-row-5').props.onClick();
+    tree = ui.renderOverview({ requests: reqs });
+    const donut = ui.find(tree, 'agy-project-donut');
+    const otherSeg = ui.findAll(donut, n => n.type === 'circle' && n.props?.['data-project'] === '__other__')[0];
+    const topSeg = ui.findAll(donut, n => n.type === 'circle' && n.props?.['data-project'] === '/work/proj0')[0];
+    assert.equal(otherSeg.props['data-dim'], undefined);
+    assert.equal(topSeg.props['data-dim'], 'true');
+    // Switch ProjectUsage tab to cost -> unpriced projects show '-' instead of '$0.00'
+    const projectCard = ui.findAll(tree, n => n.type === 'section' && ui.collectText(n).includes('项目用量统计'))[0];
+    const costTabBtn = ui.findAll(projectCard, n => n.type === 'button' && ui.collectText(n).trim() === '费用')[0];
+    costTabBtn.props.onClick();
+    tree = ui.renderOverview({ requests: reqs });
+    assert.equal(ui.collectText(ui.find(tree, 'agy-project-donut-total')).trim(), '-');
+    const row0Text = ui.collectText(ui.find(tree, 'agy-project-row-0'));
+    assert.equal(row0Text.includes('$0.00'), false);
+    assert.equal(/[\u00b7\u2022\u2027\u30fb]/.test(row0Text), false);
+  }
+
+  // 5. Distribution shows empty state for 0-token error-only requests & empty model id falls back to '未知模型'
+  {
+    const ui = createPanelHarness(null, { overviewRange: '24h', language: 'zh-CN' });
+    const tree = ui.renderOverview({
+      requests: [
+        { id: 'err-only', conversationId: 'ce1', timestampMs: now - 5_000, model: '', inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, costUsd: null, status: 'error', error: '503' }
+      ]
+    });
+    assert.ok(ui.find(tree, 'agy-distribution-empty'));
+    assert.equal(ui.find(tree, 'agy-distribution-legend'), null);
+    assert.ok(ui.collectText(ui.find(tree, 'agy-model-statistics')).includes('未知模型'));
+  }
+});
+
+test('Overview and EventTable validate stale accountFilter, preserve alias/device names from i18n, and handle >130k requests without Math.min stack overflow', () => {
+  const now = Date.now();
+  // 1. Stale selected account falls back to 'all' instead of stranding Overview / EventTable at 0 requests
+  {
+    const ui = createPanelHarness(
+      {
+        activeId: 'a1',
+        accounts: [
+          { id: 'a1', email: 'alice@example.com', alias: 'Settings' },
+          { id: 'a2', email: 'bob@example.com', alias: 'Work' }
+        ]
+      },
+      { overviewRange: 'today', language: 'zh-CN', multiAccount: true }
+    );
+    const initialDash = {
+      activeAccountEmail: 'alice@example.com',
+      accountEmails: ['alice@example.com', 'bob@example.com', 'gone@example.com'],
+      devices: [
+        { deviceId: 'dev-1', deviceName: 'Settings', isLocal: true },
+        { deviceId: 'dev-2', deviceName: 'Overview', isLocal: false }
+      ],
+      requests: [
+        { id: 'r1', conversationId: 'c1', timestampMs: now - 5_000, model: 'Gemini 4 Neon', inputTokens: 100, cacheReadTokens: 0, outputTokens: 50, costUsd: 0.01, status: 'success', accountEmail: 'alice@example.com', deviceId: 'dev-1', deviceName: 'Settings' },
+        { id: 'r2', conversationId: 'c2', timestampMs: now - 4_000, model: 'Gemini 4 Neon', inputTokens: 100, cacheReadTokens: 0, outputTokens: 50, costUsd: 0.01, status: 'success', accountEmail: 'gone@example.com', deviceId: 'dev-2', deviceName: 'Overview' }
+      ]
+    };
+    let tree = ui.renderOverview(initialDash);
+    // Device names matching i18n keys ('Overview') are preserved instead of translated to '概览'
+    assert.equal(ui.collectText(ui.find(tree, 'agy-overview-device-filter-dev-2')).trim(), 'Overview');
+    // Manually select 'gone@example.com'
+    ui.find(tree, 'agy-overview-account-filter-gone@example.com').props.onClick();
+    tree = ui.renderOverview(initialDash);
+    assert.equal(ui.find(tree, 'agy-overview-account-filter-gone@example.com').props.selected, true);
+    // Account disappears (e.g., peer sync disabled): must fall back to 'all' and still show remaining requests
+    const shrunkDash = {
+      activeAccountEmail: 'alice@example.com',
+      accountEmails: ['alice@example.com', 'bob@example.com'],
+      requests: [initialDash.requests[0]]
+    };
+    tree = ui.renderOverview(shrunkDash);
+    assert.equal(ui.find(tree, 'agy-overview-account-filter-all').props.selected, true);
+    assert.ok(ui.find(tree, 'agy-model-statistics'));
+
+    // EventTable preserves device names from i18n and falls back to 'all' when selected account disappears
+    let evTree = ui.renderEventTable(initialDash, false);
+    assert.equal(ui.collectText(ui.find(evTree, 'agy-device-filter-dev-2')).trim(), 'Overview');
+    ui.find(evTree, 'agy-account-filter-gone@example.com').props.onClick();
+    evTree = ui.renderEventTable(initialDash, false);
+    assert.equal(ui.find(evTree, 'agy-account-filter-gone@example.com').props.selected, true);
+    evTree = ui.renderEventTable(shrunkDash, false);
+    assert.equal(ui.find(evTree, 'agy-account-filter-all').props.selected, true);
+    assert.ok(ui.collectText(ui.find(evTree, 'agy-requests-table')).includes('Gemini 4 Neon'));
+  }
+
+  // 2. Huge request array (>130k) does not throw RangeError in oldestTimestamp calculation
+  {
+    const ui = createPanelHarness(null, { overviewRange: 'today', language: 'zh-CN' });
+    const huge = new Array(130_000);
+    const oldTs = now - 10 * 86_400_000;
+    for (let i = 0; i < huge.length; i++) {
+      huge[i] = { id: `h-${i}`, conversationId: 'ch', timestampMs: oldTs + i, model: 'Gemini 4 Neon', inputTokens: 1, cacheReadTokens: 0, outputTokens: 1, costUsd: 0, status: 'success' };
+    }
+    assert.doesNotThrow(() => ui.renderOverview({ requests: huge }));
+  }
+});
+
+test('Quotas, AccountSwitcher, QuickPopover, and POSIX switchAccount stay aligned with live capabilities and recover from external credential drift', async () => {
+  const now = Date.now();
+  const driftedAccounts = {
+    activeId: 'acct-a',
+    vaultSupported: true,
+    credentialMismatch: { uiEmail: 'bob@example.com', credentialEmail: 'alice@example.com' },
+    accounts: [
+      {
+        id: 'acct-a',
+        email: 'alice@example.com',
+        name: 'Alice',
+        hasCredential: true,
+        tier: { id: 'free-tier', name: 'Free' },
+        syncedAtMs: now - 60_000,
+        lastUsedAtMs: now - 60_000,
+        groups: [{ displayName: 'Gemini Models', buckets: [{ bucketId: 'g-5h', window: '5h', remainingFraction: 0.9, resetTimeMs: now + 3600_000 }] }]
+      },
+      {
+        id: 'acct-b',
+        email: 'bob@example.com',
+        name: 'Bob',
+        hasCredential: true,
+        tier: { id: 'g1-ultra-tier', name: 'Google AI Ultra' },
+        syncedAtMs: now - 120_000,
+        lastUsedAtMs: now - 120_000,
+        groups: [{ displayName: 'Gemini Models', buckets: [{ bucketId: 'g-5h', window: '5h', remainingFraction: 0.05, resetTimeMs: now + 3600_000 }] }]
+      }
+    ]
+  };
+  const ui = createPanelHarness(
+    driftedAccounts,
+    { enabled: true, multiAccount: true, accountViewMode: 'list', titlebarQuickPanel: true, language: 'zh-CN' },
+    {
+      capabilities: { email: 'bob@example.com', name: 'Bob', planId: 'g1-ultra-tier', plan: 'Google AI Ultra' }
+    }
+  );
+  const quotasTree = ui.renderQuotas();
+  const mismatchBanner = ui.find(quotasTree, 'agy-credential-mismatch');
+  assert.ok(mismatchBanner, 'Quotas must surface credentialMismatch banner');
+  const mismatchText = ui.collectText(mismatchBanner);
+  assert.ok(mismatchText.includes('alice@example.com'));
+  assert.equal(/[\u00b7\u2022\u2027\u30fb]/u.test(mismatchText), false);
+
+  const rowA = ui.find(quotasTree, 'agy-account-row-acct-a');
+  const rowB = ui.find(quotasTree, 'agy-account-row-acct-b');
+  assert.equal(rowB.props['data-active'], 'true', 'Row matching live capabilities.email must be marked active even when store.activeId lags');
+  assert.equal(rowA.props['data-active'], undefined, 'Stale store.activeId row must not falsely show active');
+  assert.ok(ui.find(quotasTree, 'agy-switch-account-acct-a'), 'Switch button must remain available for drifted stored activeId');
+  assert.ok(ui.find(quotasTree, 'agy-switch-account-acct-b'), 'Reapply button must be available on mismatched window account for one-click recovery');
+  assert.ok(ui.find(quotasTree, 'agy-refresh-quota-acct-b'));
+
+  let swTree = ui.renderSwitcher();
+  ui.find(swTree, 'agy-account-switcher-trigger').props.onClick();
+  swTree = ui.renderSwitcher();
+  const popMismatch = ui.find(swTree, 'agy-popover-credential-mismatch');
+  assert.ok(popMismatch, 'AccountSwitcher must surface credentialMismatch banner');
+  assert.equal(/[\u00b7\u2022\u2027\u30fb]/u.test(ui.collectText(popMismatch)), false);
+
+  // Under active mismatch, QuickPopover pauses unverified low-quota alerts; without mismatch, activeId lag still alerts from capabilities-matched acct-b
+  assert.equal(ui.find(ui.renderQuickPopover(), 'agy-quick-trigger-tooltip'), null);
+  const { credentialMismatch: _cleared, ...verifiedLagAccounts } = driftedAccounts;
+  const lagUi = createPanelHarness(
+    verifiedLagAccounts,
+    { enabled: true, multiAccount: true, accountViewMode: 'list', titlebarQuickPanel: true, language: 'zh-CN' },
+    { capabilities: { email: 'bob@example.com', name: 'Bob', planId: 'g1-ultra-tier', plan: 'Google AI Ultra' } }
+  );
+  assert.equal(lagUi.find(lagUi.renderQuotas(), 'agy-switch-account-acct-b'), null);
+  const qpTree = lagUi.renderQuickPopover();
+  const qpTip = lagUi.find(qpTree, 'agy-quick-trigger-tooltip');
+  assert.ok(qpTip && lagUi.collectText(qpTip).includes('5%'), 'QuickPopover must evaluate quota alert from capabilities-matched acct-b instead of stale acct-a');
+
+  // Linux/POSIX switchAccount must NOT short-circuit unchanged:true when the active keyring was externally overwritten OR UI drifted
+  const dir = mkdtempSync(join(tmpdir(), 'agy-posix-drift-'));
+  try {
+    let clock = 1_700_000_000_000;
+    const vault = createFakeVault({ 'gemini:antigravity': 'token-A' });
+    let relaunches = 0;
+    const store = createAccountsStore(dir, {
+      platform: 'linux',
+      now: () => clock,
+      vault,
+      relaunch: () => {
+        relaunches++;
+        return { scheduled: true };
+      }
+    });
+    const s1 = store.syncActive({ email: 'alpha@example.com', name: 'Alpha' });
+    const alphaId = s1.activeId;
+    vault.slots.set('gemini:antigravity', 'token-B');
+    store.syncActive({ email: 'beta@example.com', name: 'Beta' });
+    store.switchAccount(alphaId);
+    store.syncActive({ email: 'alpha@example.com', name: 'Alpha' });
+    relaunches = 0;
+
+    // External CLI overwrites gemini:antigravity with beta's token while accounts.json activeId stays alphaId
+    vault.slots.set('gemini:antigravity', 'token-B');
+    const recover = store.switchAccount(alphaId);
+    assert.equal(recover.ok, true);
+    assert.equal(recover.unchanged, undefined, 'POSIX switchAccount must bypass unchanged short-circuit when active keyring email drifted');
+    assert.equal(recover.relaunching, true);
+    assert.equal(relaunches, 1);
+    assert.equal(vault.slots.get('gemini:antigravity'), 'token-A');
+    assert.equal(vault.slots.get(`agy-powertools:account:${alphaId}`), 'token-A');
+
+    // UI stuck on beta while activeId and keychain both say alpha must STILL bypass unchanged:true
+    store.syncActive({ email: 'alpha@example.com', name: 'Alpha' });
+    const uiDrift = store.syncActive({ email: 'beta@example.com', name: 'Beta' });
+    assert.ok(uiDrift.credentialMismatch);
+    assert.equal(store.confirmedQuotaEmail(), '');
+    const relaunchForAlpha = store.switchAccount(alphaId);
+    assert.equal(relaunchForAlpha.ok, true);
+    assert.equal(relaunchForAlpha.unchanged, undefined, 'POSIX switchAccount must bypass unchanged short-circuit when confirmedQuotaEmail is cleared by UI drift');
+    assert.equal(relaunchForAlpha.relaunching, true);
+
+    // Once active keyring and UI confirm alpha@example.com, switching to alphaId is a no-op again
+    store.syncActive({ email: 'alpha@example.com', name: 'Alpha' });
+    const steady = store.switchAccount(alphaId);
+    assert.equal(steady.ok, true);
+    assert.equal(steady.unchanged, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Issue #297: Overview Progress shows read-only silence warning after 90s and EventTable badges stream stall errors without middle dots', () => {
+  const now = Date.now();
+  const baseState = {
+    conversationId: 'conv-297',
+    turns: [{ turnNumber: 1, status: 'running' }],
+    progress: {
+      status: 'running',
+      phase: 'streaming',
+      phaseDetail: '',
+      startedAtMs: now - 140_000,
+      elapsedMs: 140_000,
+      phaseStartedAtMs: now - 120_000,
+      phaseElapsedMs: 120_000,
+      silentSinceMs: now - 105_000,
+      silentMs: 105_000,
+      tasks: [],
+      completed: 0,
+      total: 0,
+      toolCount: 0,
+      recentActivity: []
+    }
+  };
+  const ui = createPanelHarness(null, { enabled: true, progress: true, language: 'zh-CN' }, { state: baseState });
+  const progTree = ui.renderProgress();
+  const stallHint = ui.find(progTree, 'agy-progress-stall-hint');
+  assert.ok(stallHint, 'Progress must surface read-only silence hint when silent >= 90s');
+  assert.ok(ui.collectText(stallHint).includes('疑似静默断流'));
+  assert.equal(/[\u00b7\u2022\u2027\u30fb]/u.test(ui.collectText(progTree)), false);
+
+  // Under 90s must NOT trigger false stall hint
+  const uiFresh = createPanelHarness(null, { enabled: true, progress: true, language: 'zh-CN' }, {
+    state: {
+      ...baseState,
+      progress: { ...baseState.progress, silentSinceMs: now - 45_000, silentMs: 45_000 }
+    }
+  });
+  assert.equal(uiFresh.find(uiFresh.renderProgress(), 'agy-progress-stall-hint'), null);
+
+  // EventTable errors view tags stream idle timeout & unexpected EOF errors cleanly
+  const errDashboard = {
+    requests: [],
+    errors: [
+      { id: 'e1', conversationId: 'conv-297', timestampMs: now - 5000, model: 'Gemini 4 Neon', error: 'stream reading error: stream idle timeout (10m0s): context deadline exceeded' },
+      { id: 'e2', conversationId: 'conv-297', timestampMs: now - 4000, model: 'Gemini 4 Neon', error: 'rate limit 429' }
+    ]
+  };
+  const uiErr = createPanelHarness(null, { enabled: true, language: 'zh-CN' }, { dashboard: errDashboard });
+  const errTree = uiErr.renderEventTable(errDashboard, true);
+  const badges = uiErr.findAll(errTree, n => n.props?.['data-testid'] === 'agy-error-stream-stall-badge');
+  assert.equal(badges.length, 1);
+  assert.equal(uiErr.collectText(badges[0]), '断流超时');
+  assert.equal(/[\u00b7\u2022\u2027\u30fb]/u.test(uiErr.collectText(errTree)), false);
+});
+
+test('PR #300: macOS deferred switch confirms only on receipt + keychain + desktop match and preserves slots on failure', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-accounts-mac-drift-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const vault = createFakeVault({ 'gemini:antigravity': 'token-B' }, value => createHash('sha256').update(value).digest('hex').slice(0, 12));
+  const launches = [];
+  const store = createAccountsStore(dir, {
+    platform: 'darwin', userDataDir: dir, vault,
+    relaunch(opts) { launches.push(opts); return { scheduled: true }; }
+  });
+  const beta = { email: 'beta@example.com' };
+  const { activeId } = store.syncActive(beta);
+  assert.equal(store.switchAccount(activeId).unchanged, true);
+
+  vault.slots.set('gemini:antigravity', 'token-A');
+  assert.equal(store.switchAccount(activeId).relaunching, true);
+  assert.equal(vault.slots.get('gemini:antigravity'), 'token-A');
+  assert.equal(launches.length, 1);
+  const confirmLaunch = () => {
+    const { accountId, expectedHash, switchId } = launches.at(-1).credentialSwitch;
+    assert.equal(accountId, activeId);
+    assert.equal(expectedHash, vault.inspectSaved(accountId).hash);
+    vault.restoreToActive(accountId);
+    writeFileSync(join(dir, 'relaunch-ack.json'), JSON.stringify({ appliedSwitchId: switchId, state: 'launched', ok: true, at: Date.now() }));
+    assert.equal(store.syncActive(beta).manualSwitchConfirmed, true);
+  };
+  confirmLaunch();
+
+  const drift = store.syncActive({ email: 'alpha@example.com' });
+  assert.ok(drift.credentialMismatch);
+  assert.equal(store.confirmedQuotaEmail(), '');
+  assert.equal(store.switchAccount(activeId).relaunching, true);
+  assert.equal(launches.length, 2);
+  confirmLaunch();
+  assert.equal(store.switchAccount(activeId).unchanged, true);
+
+  const dir2 = mkdtempSync(join(tmpdir(), 'agy-mac-switch-confirm-'));
+  t.after(() => rmSync(dir2, { recursive: true, force: true }));
+  const vault2 = createFakeVault({ 'gemini:antigravity': 'token-B' }, value => createHash('sha256').update(value).digest('hex').slice(0, 12));
+  let clock = 1_700_000_000_000, launch;
+  const store2 = createAccountsStore(dir2, {
+    platform: 'darwin', userDataDir: dir2, vault: vault2, now: () => clock,
+    relaunch(opts) { launch = opts; return { scheduled: true }; }
+  });
+  const alpha = { email: 'alpha@example.com' };
+  const betaId = store2.syncActive(beta).activeId;
+  vault2.slots.set('gemini:antigravity', 'token-A');
+  const alphaId = store2.syncActive(alpha).activeId;
+
+  assert.throws(() => store2.switchAccount(betaId, { triggerRelaunch: false }), /未能安全重启/);
+  assert.equal(store2.list().switchPending, undefined);
+  assert.equal(vault2.slots.get('gemini:antigravity'), 'token-A');
+  assert.equal(store2.switchAccount(betaId).activeId, alphaId);
+  assert.throws(() => store2.prepareAdd(), /正在切换账号/);
+  assert.equal(store2.syncActive(beta).pendingSwitchIgnored, true);
+  writeFileSync(join(dir2, 'relaunch-ack.json'), JSON.stringify({ appliedSwitchId: launch.credentialSwitch.switchId, state: 'launched', ok: true, at: clock }));
+  clock += 21000;
+  const mismatch = store2.syncActive(beta);
+  assert.equal(mismatch.switchMismatch.reason, 'desktop-credential-mismatch');
+  assert.equal(mismatch.activeId, alphaId);
+  assert.equal(mismatch.accounts.find(a => a.id === betaId).hasCredential, true);
+  assert.equal(vault2.slots.get(`agy-powertools:account:${betaId}`), 'token-B');
+
+  store2.switchAccount(betaId);
+  writeFileSync(join(dir2, 'relaunch-ack.json'), JSON.stringify({ failedSwitchId: launch.credentialSwitch.switchId, ok: false, reason: 'writers-still-running' }));
+  const failed = store2.syncActive(alpha);
+  assert.equal(failed.switchMismatch.reason, 'writers-still-running');
+  assert.equal(failed.switchPending, undefined);
+  assert.equal(failed.activeId, alphaId);
+  assert.equal(failed.accounts.find(a => a.id === betaId).hasCredential, true);
+});
+
+test('PR #300: missing saved identity or unregistered live account cannot select a saved account by position, and mismatch allows Reapply', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-account-identity-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const accounts = [{ id: 'acct-a', email: 'a@example.com' }];
+  const store = createAccountsStore(dir, { vault: createFakeVault() });
+  for (const activeId of [undefined, 'removed-id']) {
+    writeFileSync(join(dir, 'accounts.json'), JSON.stringify({ activeId, accounts }));
+    assert.equal(store.list().activeId, '');
+    assert.equal(resolveCurrentAccount(store.list(), {}), null);
+  }
+  assert.equal(resolveCurrentAccount({ activeId: 'acct-a', accounts, switchPending: true }, {}), null);
+  assert.equal(resolveCurrentAccount({ activeId: 'acct-a', accounts }, {}), accounts[0]);
+
+  const savedOnly = [{ id: 'saved', name: 'Saved User', email: 'saved@example.com' }];
+  for (const [activeId, capabilities] of [
+    ['saved', { email: 'new@example.com', name: 'New User' }],
+    ['', {}]
+  ]) {
+    const ui = createPanelHarness({ activeId, accounts: savedOnly }, {}, { capabilities });
+    const trigger = ui.find(ui.renderSwitcher(), 'agy-account-switcher-trigger');
+    assert.doesNotMatch(ui.collectText(trigger), /Saved User/);
+    const quotas = ui.renderQuotas();
+    assert.ok(!ui.find(quotas, 'agy-account-row-saved').props['data-active']);
+    const header = ui.find(quotas, 'agy-setting-row-current-plan');
+    if (capabilities.email) {
+      assert.match(ui.collectText(trigger), /New User/);
+      assert.match(ui.collectText(header), /new@example\.com/);
+    }
+  }
+
+  // Confirmed mismatch warns in both panels, pauses QuickPopover alerts, and allows one-click Reapply
+  const pair = [
+    { id: 'live', email: 'live@example.com', name: 'Live User', hasCredential: true, groups: [{ displayName: 'Gemini Models', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.04 }] }] },
+    { id: 'other', email: 'other@example.com', name: 'Other User', hasCredential: true }
+  ];
+  const mismatchStore = {
+    accounts: pair, activeId: 'other', canRecordQuota: false,
+    credentialMismatch: { uiEmail: pair[0].email, credentialEmail: pair[1].email }
+  };
+  const mui = createPanelHarness(mismatchStore, {}, { capabilities: pair[0] });
+  mui.find(mui.renderSwitcher(), 'agy-account-switcher-trigger').props.onClick();
+  const popover = mui.renderSwitcher();
+  assert.ok(mui.find(popover, 'agy-popover-credential-mismatch'));
+  mui.find(popover, 'agy-account-row-live').props.onClick();
+  assert.ok(mui.find(mui.renderSwitcher(), 'agy-account-switch-dialog'));
+
+  const quotas = mui.renderQuotas();
+  assert.ok(mui.find(quotas, 'agy-credential-mismatch'));
+  assert.equal(mui.find(quotas, 'agy-account-row-live').props['data-active'], 'true');
+  mui.find(quotas, 'agy-switch-account-live').props.onClick();
+  assert.ok(mui.find(mui.renderQuotas(), 'agy-account-switch-dialog'));
+
+  const qpTree = mui.renderQuickPopover();
+  assert.equal(mui.find(qpTree, 'agy-quick-trigger-tooltip'), null, 'QuickPopover must pause low-quota alerts while credentialMismatch is active');
+});
+
+test('async credential prefetch discards stale active slot and pending-switch state before backing up', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-accounts-prefetch-'));
+  try {
+    const active = 'gemini:antigravity';
+    const vault = createFakeVault({ [active]: 'token-A' });
+    vault.targetFor = id => `agy-powertools:account:${id}`;
+    const store = createAccountsStore(dir, { vault, platform: 'linux' });
+    const alpha = store.syncActive({ email: 'alpha@example.com' }).activeId;
+    vault.slots.set(active, 'token-B');
+    const beta = store.syncActive({ email: 'beta@example.com' }).activeId;
+    vault.slots.set(active, 'token-A');
+    store.syncActive({ email: 'alpha@example.com' });
+    let release;
+    let started;
+    const began = new Promise(resolve => { started = resolve; });
+    const paused = new Promise(resolve => { release = resolve; });
+    vault.inspectManyAsync = async targets => {
+      const snapshot = new Map(targets.map(target => [target, vault.inspect(target)]));
+      started();
+      await paused;
+      return snapshot;
+    };
+    let backups = 0;
+    vault.saveActiveToAsync = async (...args) => { backups++; return vault.saveActiveTo(...args); };
+    const refresh = store.refreshCredentialsAsync();
+    const rejected = assert.rejects(refresh, /账号状态已更改/);
+    await began;
+    const switched = await store.switchAccount(beta, { triggerRelaunch: false });
+    assert.equal(switched.activeId, beta);
+    release();
+    await rejected;
+    assert.equal(backups, 0);
+    assert.equal(vault.slots.get(active), 'token-B');
+    assert.equal(vault.slots.get(vault.targetFor(alpha)), 'token-A');
+    assert.equal(store.list().activeId, beta);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('async account sync reuses a matching slot and passes identity and hash guards when it rotates', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-accounts-batch-'));
+  try {
+    const active = 'gemini:antigravity';
+    const vault = createFakeVault({ [active]: 'token-A' });
+    vault.targetFor = id => `agy-powertools:account:${id}`;
+    const store = createAccountsStore(dir, { vault });
+    const accountId = store.syncActive({ email: 'alpha@example.com' }).activeId;
+    vault.inspectManyAsync = async targets => new Map(targets.map(target => [target, vault.inspect(target)]));
+    const copies = [];
+    vault.saveActiveToAsync = async (id, opts) => { copies.push({ id, opts }); return vault.saveActiveTo(id); };
+    assert.equal((await store.syncActiveAsync({ email: 'alpha@example.com' })).canRecordQuota, true);
+    assert.equal(copies.length, 0);
+    vault.slots.set(active, 'tok-alpha');
+    assert.equal((await store.syncActiveAsync({ email: 'alpha@example.com' })).canRecordQuota, true);
+    assert.deepEqual(copies, [{ id: accountId, opts: { expectedEmail: 'alpha@example.com', expectedHash: 'H_tok-alpha' } }]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

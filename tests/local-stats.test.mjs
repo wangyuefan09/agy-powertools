@@ -9,7 +9,7 @@ import { createSettingsStore, sanitizeImportedSettings, SETTINGS_EXPORT_FORMAT }
 test('local-only profile survives legacy settings, attempted feature enabling, reset and corrupt settings', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-local-stats-'));
   try {
-    const forbidden = ['multiAccount', 'autoSwitchAccount', 'overviewQuota', 'composerQuotaHalo', 'autoCheckUpdates', 'autoInstallUpdates'];
+    const forbidden = ['multiAccount', 'autoSwitchAccount', 'overviewQuota', 'overviewCodexQuota', 'composerQuota', 'composerQuotaHalo', 'autoCheckUpdates', 'autoInstallUpdates'];
     const legacy = Object.fromEntries(forbidden.map(key => [key, true]));
     writeFileSync(join(dir, 'settings.json'), JSON.stringify({ ...legacy, overviewRange: 'weeklyQuota' }));
     const store = createSettingsStore(dir);

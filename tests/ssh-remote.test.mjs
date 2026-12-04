@@ -16,7 +16,7 @@ import {
   createRemoteTelemetryBridge
 } from '../lib/ssh-remote.mjs';
 import { parseSessionData } from '../lib/session-parser.mjs';
-import { startNativeIntegration, isHubTarget } from '../lib/native-host.mjs';
+import { startNativeIntegration, isHubTarget, nativeBundleHash } from '../lib/native-host.mjs';
 
 const varint = value => {
   const bytes = [];
@@ -228,6 +228,8 @@ test('createRemoteTelemetryBridge runs in-memory worker over child stdio, tolera
     const args = spawnCalls[0].args;
     assert.ok(args.includes('-T'));
     assert.ok(args.includes('BatchMode=yes'));
+    assert.ok(args.includes('Compression=yes'));
+    assert.ok(args.includes('ForwardAgent=no'));
     assert.ok(args.includes('-F'));
     assert.ok(args.includes(cfgPath));
     assert.deepEqual(args.slice(-3), ['homelab', 'sh', '-s']);
@@ -244,6 +246,38 @@ test('createRemoteTelemetryBridge runs in-memory worker over child stdio, tolera
     assert.equal(remoteDash.totalRequests, 2);
     assert.equal(remoteSearch.results.length, 1);
     assert.equal(remoteSearch.results[0].conversationId, 'conv-main');
+
+    const stateParams = { conversationId: 'conv-main', knownRev: remoteState.rev };
+    assert.deepEqual(await bridge.state('homelab', stateParams), { unchanged: true, rev: remoteState.rev });
+    const subagentParams = { conversationIds: ['sub-1', 'missing-sub'] };
+    assert.deepEqual(await bridge.subagents('homelab', { ...subagentParams, knownRev: remoteSubagents.rev }),
+      { unchanged: true, rev: remoteSubagents.rev });
+    assert.equal(await bridge.subagents('homelab', subagentParams), remoteSubagents);
+    assert.equal(remoteSubagents.sessions['sub-1'].turns, undefined);
+    assert.deepEqual(await bridge.dashboard('homelab', { force: true, knownRev: remoteDash.rev }),
+      { unchanged: true, rev: remoteDash.rev });
+    assert.equal(await bridge.dashboard('homelab'), remoteDash);
+    const execution = { status: 'running', isRunning: true };
+    const running = await bridge.state('homelab', { ...stateParams, execution });
+    assert.notEqual(running.rev, remoteState.rev);
+    assert.deepEqual(await bridge.state('homelab', { ...stateParams, execution, knownRev: running.rev }),
+      { unchanged: true, rev: running.rev });
+
+    const logsPath = id => join(appDataDir, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
+    for (const id of ['conv-main', 'sub-1']) {
+      const path = logsPath(id);
+      writeFileSync(path, readFileSync(path, 'utf8') + JSON.stringify({
+        step_index: 2, type: 'USER_INPUT', created_at: '2026-11-22T01:00:09Z', content: '<USER_REQUEST>Follow up</USER_REQUEST>'
+      }) + '\n');
+    }
+    assert.notEqual((await bridge.state('homelab', stateParams)).rev, remoteState.rev);
+    assert.notEqual((await bridge.subagents('homelab', subagentParams)).rev, remoteSubagents.rev);
+    const timelineDir = join(appDataDir, 'plugin_data', 'agy-powertools');
+    writeFileSync(join(timelineDir, 'account-timeline.json'), JSON.stringify([{ email: 'ssh@example.test', sinceMs: Date.now() - 1000 }]));
+    const withAccount = await bridge.dashboard('homelab', { force: true, knownRev: remoteDash.rev });
+    assert.notEqual(withAccount.rev, remoteDash.rev);
+    assert.equal(withAccount.remoteAccountTimeline.at(-1).email, 'ssh@example.test');
+
   } finally {
     await bridge.close();
   }
@@ -403,6 +437,7 @@ test('startNativeIntegration routes SSH windows to remoteTelemetry, isolates dis
                   result: {
                     value: {
                       version: JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version,
+                      bundleHash: nativeBundleHash(),
                       healthy: true,
                       mounted: isSsh ? 2 : 1,
                       conversationId: isSsh ? 'c-remote' : 'c-local',
@@ -416,7 +451,7 @@ test('startNativeIntegration routes SSH windows to remoteTelemetry, isolates dis
                 return {
                   result: {
                     value: {
-                      ua: 'Mozilla/5.0 Antigravity/2.34.0',
+                      ua: 'Mozilla/5.0 Antigravity/2.34.0', isHub: true,
                       sshKind: isSsh ? 'ssh' : '',
                       sshHost: isSsh ? 'homelab' : '',
                       title: isSsh ? 'Proj - Antigravity (SSH: homelab)' : 'Local - Antigravity'
@@ -480,9 +515,10 @@ test('startNativeIntegration routes SSH windows to remoteTelemetry, isolates dis
     const health = await stop.health();
     assert.equal(health.healthy, true);
     assert.equal(health.connected, true);
+    assert.equal(health.bundleHash, nativeBundleHash());
     assert.deepEqual(health.windows, [
-      { sshHost: null, healthy: true, mounted: 1, conversationId: 'c-local' },
-      { sshHost: 'homelab', healthy: true, mounted: 2, conversationId: 'c-remote' }
+      { sshHost: null, healthy: true, bundleHash: nativeBundleHash(), mounted: 1, conversationId: 'c-local' },
+      { sshHost: 'homelab', healthy: true, bundleHash: nativeBundleHash(), mounted: 2, conversationId: 'c-remote' }
     ]);
 
     targets[1].title = 'Bare Title On Settings';
@@ -544,7 +580,7 @@ test('local state cache invalidates on task.md edits, execution.live/subagent ti
             if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 'script-1' };
             if (method === 'Runtime.evaluate') {
               const expr = String(params.expression || '');
-              if (expr.includes('navigator.userAgent')) return { result: { value: { ua: 'Antigravity/2.35.2', sshKind: '', sshHost: '', title: target.title } } };
+              if (expr.includes('navigator.userAgent')) return { result: { value: { ua: 'Antigravity/2.35.2', isHub: true, sshKind: '', sshHost: '', title: target.title } } };
               if (expr.includes('globalThis.__agyPowertoolsReceive')) {
                 const match = expr.match(/globalThis\.__agyPowertoolsReceive\?\.\((\d+),([\s\S]+)\)$/);
                 if (match) replies.push({ id: Number(match[1]), payload: JSON.parse(match[2]) });

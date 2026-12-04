@@ -14,7 +14,7 @@ Use this skill to delegate local-codebase subtasks or second-opinion reviews dir
   - Parallel independent slices across separate files or modules.
 - **Keep on the parent agent**:
   - Browser automation, `search_web`, and third-party MCP servers or external SaaS integrations.
-  - Direct-API external subagents use local workspace tools (`list_dir`, `glob_files`, `search_files`, `read_file`, `edit_file`, `write_file`, `run_command`), while Native Codex workers run inside Codex's own sandbox (`read-only` or `workspace-write`).
+  - Direct-API external subagents use local workspace tools (`list_dir`, `glob_files`, `search_files`, `read_file`, `edit_file`, `write_file`, `run_command`), while Native Codex workers run inside Codex's own sandbox (`read-only`, `workspace-write`, or explicitly requested `danger-full-access`).
 
 ## 2. Available MCP Tools (`agy-powertools_external`)
 
@@ -25,10 +25,11 @@ Call these 3 tools directly with `call_mcp_tool`:
    - Optional argument: `forceCodexCatalog` (boolean, bypasses the 60s Codex catalog cache).
 2. `external_ask`
    - Fast single-turn question, architecture check, or second-opinion request across Direct-API or Native Codex targets.
-   - Arguments: `prompt` (required), plus optional `target`, `systemPrompt`, `reasoningEffort` (for Codex targets), `timeoutMs`.
+   - Arguments: `prompt` (required), plus optional `target`, `systemPrompt`, `reasoningEffort` (for Codex targets), `serviceTier` (for Codex targets), `images` (local image paths for Codex `--image`), `ephemeral` (boolean for Codex `--ephemeral`), `timeoutMs`.
 3. `external_worker_run`
    - Full autonomous workspace subagent with background execution, live session persistence, diff tracking, and context window / tok/s telemetry.
-   - Arguments: `prompt` (required unless `waitOnly: true` with `sessionId`), plus optional `target`, `sessionId` (to wait on a running worker or continue a finished Direct-API/Codex session with full history), `role`, `cwd`, `permission`, `reasoningEffort` (for Codex targets), `maxSteps`, `timeoutMs` (total background execution ceiling, default `1800000` = 30 min, max `3600000` = 60 min, plus a 5-min inactivity watchdog), `waitMs` (per-call wait slice, default `120000` = 2 min, clamped `50..150000`), and `waitOnly` (boolean, default `false`).
+   - Always pass `prompt` and the absolute project `cwd` when starting a worker or following up on a finished session. For `waitOnly: true`, pass the `sessionId` and omit `prompt` and `cwd`.
+   - Optional arguments include `target`, `sessionId`, `role`, `permission`, `reasoningEffort` (for Codex targets), `serviceTier` (for Codex targets), `images` (local image paths for Codex `--image`), `ephemeral` (boolean for Codex `--ephemeral`, disables resume), `maxSteps`, `timeoutMs` (total background execution time), `waitMs` (per-call wait), and `async` (boolean, uses `waitMs: 0` unless a positive `waitMs` is supplied).
 
 ## 3. Target Formats and Exact Model Slugs
 
@@ -37,24 +38,26 @@ Call these 3 tools directly with `call_mcp_tool`:
   - `codex::default` uses the user's local Codex CLI/Desktop default model from `~/.codex/config.toml`.
   - `codex::<exact_slug>` targets a specific Codex model. Always preserve the **exact case-sensitive slug** returned by `external_list_workers` (for example `codex::cpa/gpt-6.2-astra` or `codex::cpa/GPT-6.2-Astra`); never lowercase or rewrite model IDs.
   - Pass `reasoningEffort` only with an effort value listed in that model's `supportedReasoningEfforts` (for example `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`). Omit it to use the user's configured `externalCodexEffort` or the model default.
+  - Pass `serviceTier` when overriding the Codex speed tier (for example `default`, `priority`, `fast`, `flex`, `ultrafast`). Omit it to use the user's configured `externalCodexServiceTier` or `~/.codex/config.toml`.
 
 ## 4. Long-Running Tasks and Non-Aborting Background Wait
 
 Antigravity enforces a hard 3-minute (`180s`) deadline per MCP tool call. To prevent long-running tasks (such as deep `GPT-6.2-Astra (high)` coding or refactoring runs) from being killed mid-work:
 
-- **Decoupled background execution**: `external_worker_run` runs the worker in the background with a generous total execution ceiling (`timeoutMs`, default `1800000` = 30 min, up to `3600000` = 60 min, paired with a 5-min inactivity watchdog) while each MCP call waits up to `waitMs` (default `120000` = 2 min, max `150000`).
+- **Decoupled background execution**. `external_worker_run` runs the worker in the background with a total execution ceiling (`timeoutMs`, default `1800000` = 30 min, up to `3600000` = 60 min). Codex checks stdout, stderr, and rollout activity with a 15 minute inactivity timeout. Use `idleTimeoutMs` to override it within the total timeout. Each MCP call waits up to `waitMs`, which defaults to `120000` and clamps positive values to `50..150000`. Use `waitMs: 0` to return immediately.
 - **Fast tasks (< `waitMs`)**: complete and return `{ ok: true, status: "completed", text, touchedFiles, ... }` in a single tool call with zero extra round trips.
 - **Long tasks (> `waitMs`)**: cleanly yield `{ ok: true, status: "running", stillRunning: true, sessionId, phase, step, durationMs, contextWindow, usage, touchedFiles, resumeCommand, message }` without aborting the running worker.
-- **Continue waiting with `waitOnly: true`**: whenever a call returns `stillRunning: true`, call `external_worker_run({ sessionId, waitOnly: true })` (omitting `prompt`) to re-attach and wait for the next slice until `status: "completed"` (repeat as needed for multi-minute runs).
+- **Continue waiting with `waitOnly: true`**: whenever a call returns `stillRunning: true`, call `external_worker_run({ sessionId, waitOnly: true })` to wait for the next slice or retrieve the final result. Add `waitMs: 0` to check status immediately.
 - **Never re-send the prompt or treat `stillRunning: true` as a failure**: re-sending the prompt is unnecessary because the worker is still making progress in the background. You can also inspect live running workers anytime via `external_list_workers`, or explicitly stop a worker from the Powertools UI Stop button.
 
 ## 5. Parallel Tasks and Multi-Turn Follow-Ups
 
 - **Fresh task**: call `external_worker_run({ prompt, cwd, role, permission })` (omit `target` to use the user's configured default target).
-- **Parallel tasks**: issue multiple `call_mcp_tool` calls to `external_worker_run` or `external_ask` in the same turn to run independent workers concurrently. If any parallel worker yields `stillRunning: true`, call `external_worker_run({ sessionId, waitOnly: true })` in parallel for each remaining active `sessionId`.
-- **Follow-up on a finished session**: once a session has finished, pass its `sessionId` and a new `prompt` into `external_worker_run({ sessionId, prompt })` to continue that session automatically (Direct-API replays persisted messages; Native Codex runs `codex exec resume` on the stored thread ID).
+- **Parallel tasks**: launch each independent worker with `external_worker_run({ prompt, cwd, waitMs: 0 })`. You can use `async: true` in place of `waitMs: 0`. This lets workers run concurrently even when Antigravity dispatches MCP calls serially. Launch all workers first, then call `external_worker_run({ sessionId, waitOnly: true })` for each active session to collect its result.
+- **Follow-up on a finished session**: call `external_worker_run({ sessionId, prompt, cwd })` with a new prompt and the absolute workspace path. Direct-API replays persisted messages. Native Codex runs `codex exec resume` on the stored thread ID.
 
 ## 6. Permission Ceiling and Disabled State
 
 - External subagents run only when enabled in Powertools Settings (`externalSubagents: true`). When turned off, `external_ask` and `external_worker_run` return `{ ok: false, code: "disabled", error: "Powertools external subagents are disabled in Settings." }`.
-- Permission tiers are strictly clamped downward to the user's configured `externalPermission` ceiling (`read-only`, `workspace-write`, `workspace-exec`). Native Codex maps `read-only` to `-s read-only` and `workspace-write`/`workspace-exec` to `-s workspace-write`, never bypassing approvals or sandboxing. Request only the minimum tier needed for the task.
+- Request the minimum permission needed. A local Codex worker starts with `full-access` only if Settings allows it and the call explicitly requests `permission: "full-access"`. With that ceiling, omitted permission defaults to `workspace-write`. Codex uses `danger-full-access` for explicitly granted full access and applies the current ceiling on resume. Direct API workers reject `full-access`.
+- Pass `parentConversationId` when you know the owning Antigravity conversation ID, especially if several conversations are running in the same workspace. Leave it unset when unknown. If ownership is ambiguous, the worker appears under Unattributed.

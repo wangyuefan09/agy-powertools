@@ -224,6 +224,153 @@ Cada opção entra em vigor imediatamente em **Powertools -> Configurações** e
 
 ## Registro de alterações
 
+### v2.19.14
+
+**Correções e melhorias**
+- `updates` Iniciar o processo de atualização a quente do Windows pelo Explorador para sair do Job Object do aplicativo hospedeiro, confirmar a prontidão e reverter automaticamente e de forma atômica as instalações interrompidas (#319).
+- `accounts` Executar sondagens e inspeções em lote do cofre de credenciais do Windows de forma assíncrona e sem bloqueios (PR #318).
+- `database` Usar o mesmo marcador de cache do SQLite para arquivos WAL vazios e ausentes (PR #310).
+- `ssh-remote` Ignorar o processamento do cache quando uma consulta incremental retornar `unchanged` e habilitar a compactação das conexões SSH persistentes (#324).
+- `external-agent` Reforçar o limite de permissões dos subagentes externos locais do Codex e exigir a ativação explícita de `full-access` (PR #311).
+- `external-agent` Agrupar os subagentes externos em “Sem atribuição” quando várias conversas estiverem em execução paralela (#312).
+- `ui` Exibir opcionalmente na Visão geral os indicadores de cota restante do Codex local para 5 horas e para a semana. Desativado por padrão (#316).
+- `ui` Usar o tamanho de fonte nativo no grupo de monitoramento da barra lateral (#321), permitir manter itens lidos até serem removidos manualmente (#317) e mostrar perguntas paralelas de `/btw` em sublinhas recuadas (#315).
+- `accounts` Montar as janelas de risco, adição e troca de conta em `document.body` para evitar que sejam cortadas pelo painel flutuante (#320).
+- `ui` Traduzir “Abrir em” e “Navegador integrado (padrão)” no menu de contexto de links seguros (#309).
+
+### v2.19.13
+
+**Correções e melhorias**
+- `accounts` Verificar a conta ativa e a cota por janela, permitir a reaplicação das credenciais e adiar a troca de conta no macOS até o encerramento (PR #300, @yulong-ge).
+- `sidebar` Ações nativas de conversa no menu de contexto do grupo de monitoramento da barra lateral (PR #302, @openai0229).
+- `translation` Priorizar `annotations.title` na tradução de títulos, ignorar conversas fixadas e aumentar o limite de tokens dos modelos de raciocínio (#304).
+- `auto-commit` Deixar o fluxo nativo tratar conversas temporárias de commit automático (`trajectoryType === 23`) (#305).
+- `prediction` Preservar o início e o fim de entradas longas e tornar as instruções da previsão de intenção mais precisas (#306).
+- `subagents` Subagentes externos do Codex aceitam imagens (`--image`) e sessões que não podem ser retomadas (`--ephemeral`) (#307).
+- `install` Sincronizar o MCP e as habilidades incluídas com os subagentes externos e a ramificação de respostas, oferecer um controle separado para as regras e manter as configurações nas atualizações com um cache SHA-256 (#308).
+
+### v2.19.12
+
+**Correcoes e observabilidade somente leitura**
+- `accounts` Absorve PR #296: alinha a conta ativa com `capabilities().email`, preserva e exibe alertas inline de `credentialMismatch` e corrige a recuperacao de troca no POSIX
+- `progress` Adiciona classificacao estritamente somente leitura para quedas de stream (`stream idle timeout` / `unexpected EOF`) e aviso discreto apos 90s sem saida, sem interferir no Antigravity (#297)
+- `ui` Absorve e reforca PR #236: corrige estouro de viewport em janelas sem borda no Linux X11 (com protecao para zoom-out), sem impacto no Windows ou macOS
+
+### v2.19.11
+
+**Polimento de UX e correcoes**
+- `outline` Mantem o navegador nativo do Antigravity via CSS quando oculto por `.invisible` em telas estreitas ou divididas (com espacamento esquerdo limpo) e redesenha o indice alternativo em tracos finos nativos (#280)
+- `subagent` Corrige opcoes duplicadas e fixas de `service_tier` do Codex: le estritamente os `serviceTiers` reais da Codex CLI (`Fast` / `Ultrafast`), oculta a linha para modelos sem niveis e limpa valores antigos ao trocar de modelo (PR #295)
+
+### v2.19.10
+
+**Novidades**
+- `subagent` Adiciona e reforça a configuração `service_tier` (nível de velocidade) do Codex e a substituição via MCP, com localização nos 13 idiomas da interface (PR #295)
+
+**Correções e confiabilidade**
+- `proxy` Oferece suporte a roteamento de proxy `http://` remoto, adiciona fallback em cache para o proxy do sistema operacional em `createProxyFetcher` e injeta variáveis de ambiente de proxy nos processos filhos do Codex (#291)
+- `updates` Aplica um TTL curto de nova tentativa de 15 minutos para resultados de atualização `!canInstall` e recorre a uma sonda `GET` com `Range: bytes=0-0` quando sondas `HEAD` de ativos são rejeitadas (#283)
+- `outline` Assume o controle de sumários de conversa nativos ocultos (`invisible`) em layouts estreitos e de painel direito com rastreamento via `MutationObserver` e `ResizeObserver` (#280)
+- `composer` Exclui atividades exclusivas de perguntas secundárias `/btw` do feixe de trabalho do compositor principal, mantendo intactos o brilho dos subagentes reais e o rastreamento na barra lateral (#289)
+
+### v2.19.9
+
+**Novidades**
+- `composer` Aprimora os popovers de contexto e estatísticas da sessão: subcategorias expansíveis no contexto (com `skills` sem duplicação e rateio exato), barra de detalhes fixa sem saltos sob o sparkline (saída, TTFT, tentativas e selo Fluxo / Ponta a ponta), tooltips de quantis TTFT (`Último | P50 | P90 | Média`) e economia estimada de cache, contagem de tentativas automáticas com resumo de erros e detalhamento por modelo recolhido por padrão em sessões multimodelo (#264)
+- `overview` Adiciona filtragem cruzada, detalhamento rápido e distribuição compacta em 2 cartões: clique em projetos, modelos ou dispositivos para filtrar a visão geral com chips removíveis e limpeza automática de filtros inválidos, navegue em um clique de projetos, modelos e erros para Solicitações / Erros, mantenha filtros e estado de visualização ao alternar abas na página completa e no painel rápido, exiba tooltips de TTFT `P50 / P90` e composição de tokens na tabela de modelos, divida a distribuição de uso e por dispositivo em cartões lado a lado de Tokens / Custos e mostre dicas de cobertura de preços e origem do ciclo semanal fora do pool compartilhado (#275)
+
+### v2.19.8
+
+**Novidades**
+- `paste` Adiciona suporte para colagem de texto simples grande (1-32 MiB): salva de forma assíncrona texto simples colado de 1-32 MiB no diretório de dados local do PowerTools com limpeza automática (14 dias / 256 MiB) e o insere como referência de arquivo nos 13 idiomas da interface (PR #265, obrigado a @LeonMinGod)
+
+**Correções e confiabilidade**
+- `composer` Filtra requisições auxiliares de compactação e sem saída das estatísticas de velocidade e minigráficos, alinha médias de janela, formata TTFT abaixo de 1 segundo como `xxxms`, suprime barras de cache obsoletas anteriores à compactação, renderiza anel de erro completo ao exceder a capacidade, alinha índices de amostras de cor, exibe `<0.1%` para janelas de 1M, altera `SpeedIcon` para escala logarítmica, recua tokens de raciocínio com explicação em 13 idiomas e corrige coordenadas de hover em SVGs com letterbox (PRs #260, #261, #262, obrigado a @GavinYeow123)
+- `overview` Corrige o achatamento de minigráficos de custo abaixo de 1 dólar, escala de datas futuras e janela visível no mapa de calor anual, projetos sem preço (`-`), destaque de `__other__` a partir da 6ª posição e dicas abaixo de um dia, cabeçalhos vazios com 0 tokens, resumos dos intervalos `yesterday`/`24h`, fallback para filtro de conta obsoleto, estouro de pilha acima de 100k requisições, proteção contra tradução de apelidos/nomes de dispositivo, além de preenchimento de enum de modelos e IDs de fallback (PRs #273, #274, obrigado a @GavinYeow123)
+- `quota` Separa os estados de cota semanal `expired` e `unstarted` com limitação a 7 dias, adiciona atualização manual direcionada de WAL/24h e pares de pasta limitados sem varreduras históricas completas do banco, alinha `recorded`/`retryErrors` entre Visão geral e Saúde além de `avgTps` priorizando streaming (#276, obrigado a @GavinYeow123), e pausa a sondagem do painel a cada 15 s quando oculto ou fora das abas do painel (#275, obrigado a @GavinYeow123)
+- `session` Alinha os totais de tokens de `telemetry` com a tabela `requests` do SQLite, remove duplicatas em `errorCount`, inclui durações sem streaming e de checkpoints em `modelTimeMs`, armazena em cache leituras de preços/câmbio por `mtimeMs:size` e inclui a data UTC no cache de estado local (#263, obrigado a @GavinYeow123)
+- `accounts` Revalida `stillDepleted()` antes e depois da busca de candidatos e antes de executar a contagem regressiva, com fallback `active` para grupo único (PR #259, obrigado a @yulong-ge)
+- `sidebar` Reforça o reconhecimento DOM/fiber de perguntas secundárias em múltiplas abas e a remoção de provedores compartilhados (#272, obrigado a @foreverchen9)
+
+### v2.19.7
+
+**Novidades**
+- `accounts` Adiciona `autoSwitchQuotaGroup` ("Grupo de cota de disparo": `any` / `active` / `gemini` / `claude`, padrão `any`) em Configurações -> Contas -> Troca automática, traduzido nos 13 idiomas da interface, para controlar qual grupo de cota dispara pré-verificações de 5%, troca automática por esgotamento e classificação de contas candidatas (#250, obrigado a @Ceasers)
+
+**Correções e confiabilidade**
+- `quota` Corrige a contagem dupla de `segDelta` em breves oscilações ou repiques de `remainingFraction` usando soma telescópica em trechos contíguos com checkpoints monotonicamente decrescentes e recorte reforçado de `cycleStartMs` (#253, obrigado a @fanchengliu)
+- `sidebar` Mantém visíveis no grupo de conversas em execução da barra lateral as tarefas `/btw` em segundo plano após trocar de conversa (sondagens limitadas a 4 s e expiração em 60 s) (#252, obrigado a @Ceasers), e restringe as verificações de turno ativo do Beta AI à conversa atual para que tarefas em segundo plano não bloqueiem chats ociosos ou novos (PR #257, obrigado a @nyt999sq)
+- `ui` Adiciona uma trilha de fundo fechada, sutil e adaptável ao tema atrás dos halos de cota parciais ou vazios do compositor para facilitar a leitura do progresso restante, e reduz o feixe de trabalho para ~20 fps quando a janela perde o foco mas continua visível em vez de congelar no meio do trajeto, mantendo a pausa total quando oculta (#254, obrigado a @axunhiro-source)
+- `windows` Inicia o Antigravity com `windowsHide: false` a partir dos atalhos diretos do Windows para que a janela principal apareça imediatamente (#256, obrigado a @sfgawrgarf)
+- `subagent` Adiciona fallbacks de catálogo Codex com `models_cache.json` (limite de 4 MiB) e `[desktop] enabled-reasoning-efforts` com TTL de 15 s para o cache degradado de `config.toml`, preserva o esforço de raciocínio salvo do Codex com um aviso não degradado para modelos não configurados (13 idiomas) e sincroniza `phase` em tempo real no `SubagentWorkspaceView` (PR #255, obrigado a @nyt999sq)
+
+### v2.19.6
+
+**Novidades**
+- `overview` Adiciona a coluna "TTFT médio" (`Avg TTFT`) logo após "Custo" em Estatísticas do modelo da Visão geral nos 13 idiomas da interface, excluindo automaticamente despejos finais em buffer (`isBufferedTailFlush`) quando houver amostras reais em streaming (PR #234, obrigado a @qimengdunjia; filtragem de despejo em buffer inspirada no PR #239, obrigado a @Hi-Jiajun)
+- `sync` Adiciona a opção "Pool de cota compartilhado (Grupo familiar)", desativada por padrão, em Sincronização de uso entre dispositivos para dispositivos sincronizados que compartilham uma mesma cota familiar entre contas diferentes, corrigindo também a filtragem de cota semanal em "Todas as contas" e a recuperação de `remoteGapLocked` em sincronizações atrasadas (#237, obrigado a @Fang-Zang)
+
+**Correções e confiabilidade**
+- `subagent` Corrige o deadlock de encerramento acima de 150 s no MCP stdio, o travamento de pipes stdio em processos netos de Shell/Codex, pausas de `Retry-After` sem limite, o fallback de `max_completion_tokens` e cortes em limites UTF-8 na compactação, além de condições de corrida entre processos em `live-status.json` (#244, obrigado a @GavinYeow123); aumenta o padrão do watchdog de inatividade do Codex para 15 minutos com heartbeat de crescimento do arquivo rollout e `idleTimeoutMs` configurável (#247, obrigado a @SmileYangzy)
+- `backend` Resolve 7 casos extremos críticos do backend: persistência de `availableModels` ao recarregar contas, exportação de `workspace` em `parseSessionData`, escalonamento para `SIGKILL` no `app-server` do Codex, blocos de código Markdown com CRLF no tradutor, incompatibilidade de chave no cache de ausências das notas de versão localizadas, proteção de escrita de configurações do Sidecar e precificação de modelos pelo prefixo mais longo com validações de números finitos e datas (PR #241, obrigado a @GavinYeow123)
+- `ui` Corrige o vazamento de RAF a 60 fps ao passar o cursor sobre o `ProgressOrb` concluído, a tempestade de `MutationObserver` a 2 Hz e o fallback para perda de contexto WebGL no `ComposerWorkingBeam`, a sondagem de alertas a 4 Hz em janelas ocultas e o estado travado ao redimensionar a barra lateral por arraste (PR #242, obrigado a @GavinYeow123); impede que a `WebContentsView` do navegador integrado do Antigravity cubra o painel acoplado de subagentes (#248, obrigado a @SmileYangzy)
+- `windows` Usa como fallback o `%APPDATA%\Antigravity\bin\agy-node.cmd` incluído nos atalhos diretos do Windows (PR #240, obrigado a @statertly-pixel) e desacopla o worker de reinicialização do Windows do `cmd.exe` para que o `conhost.exe` feche corretamente em vez de permanecer aberto (#238, obrigado a @sfgawrgarf)
+- `security` Preserva atributos i18n atualizados dinamicamente, impede a escalada de permissão automática `once -> session` e reforça a ocultação de credenciais em URLs de proxy, IPv6 `CONNECT` e SOCKS5 conforme RFC 1928 (PR #243, obrigado a @GavinYeow123); exige sondagem explícita do hub CDP antes da vinculação RPC, protege RPCs `file.*` em janelas remotas ou não sondadas, remove `x-api-key`/`x-goog-api-key` em redirecionamentos diretos entre origens e endurece a limpeza do inicializador no macOS e as verificações `.cmd`/ADS no Windows (#246, obrigado a @GavinYeow123)
+- `perf` Atualiza a busca em transcrições para E/S assíncrona com orçamento, pré-filtro de consulta escapada em JSON e recuperação precisa do turno final e título; amplia o cache de análise do banco para um LRU de 128 entradas com cache por carimbo de arquivo em `subagents.stats`, limita o cache de `usage-sync` com limpeza de snapshots SSH órfãos e aplica limite de 10 MiB por arquivo e timeouts de regex isolados em Worker nas ferramentas do espaço de trabalho (#245, obrigado a @GavinYeow123)
+
+### v2.19.5
+
+**Novidades**
+- `i18n` Adiciona o tailandês (`ไทย`, 13º idioma da interface), cobrindo menus nativos, página de configurações, contagens regressivas e detecção de omissão na tradução do raciocínio (PR #232, obrigado a @EEMEEMMEEx)
+- `pricing` Expande a exibição de taxas de câmbio em tempo real para 16 moedas globais (`USD`, `CNY`, `HKD`, `TWD`, `EUR`, `GBP`, `JPY`, `KRW`, `THB`, `SGD`, `CAD`, `AUD`, `BRL`, `TRY`, `VND`, `RUB`), com formatação automática sem casas decimais para `JPY`/`KRW`/`VND` e compatibilidade com caches `fx-rate.json` antigos (expandido a partir do PR #232, obrigado a @EEMEEMMEEx)
+
+**Correções**
+- `quota` Torna mais restrita a política de sincronização de cota em segundo plano: a consulta periódica, a sincronização ao final de cada turno e a abertura normal da Visão geral agora leem apenas o cache local do `language_server` do cliente sem acionar automaticamente `forceRefresh: true` em segundo plano; interrompe a consulta em segundo plano quando os indicadores de cota e a troca automática de conta estão desativados e o painel está fechado; adiciona um intervalo de espera de 30 segundos na atualização manual e de 5 minutos na verificação de troca automática por esgotamento (#231, obrigado a @xCube007)
+- `ui` Unifica a hierarquia de tamanho da fonte, peso e altura de linha entre as linhas principais de configurações, títulos de subgavetas, rótulos de controles deslizantes e descrições, evitando que rótulos secundários pareçam mais espessos do que as linhas principais ou apertados no macOS e em outras plataformas (#225, obrigado a @inkcoalw-arch)
+
+### v2.19.4
+
+**Correções**
+- `updates` Corrige reversões indevidas nas atualizações internas do aplicativo no Windows quando a verificação `/health` do sidecar candidato excede o tempo limite: recorre à verificação da versão do renderizador ativo, da impressão digital do pacote e do estado saudável via CDP em loopback, confirmando antes e depois da verificação que o mesmo PID e a mesma identidade do sidecar candidato permanecem ativos (adaptado do PR #213 com verificação posterior de PID, obrigado a @xiaojinlucky)
+- `windows` Corrige a falha de `install.ps1` / `uninstall.ps1` no modo `ConstrainedLanguage` do PowerShell usando `$env:APPDATA` e `node --version`, e adiciona diagnósticos mascarados além de avisos práticos na interface em `credential-vault` quando `Add-Type` é bloqueado pela política ConstrainedLanguage (#210, obrigado a @Ceasers)
+- `progress` Mantém a esfera 3D de progresso de tarefas animada quando ativada mesmo com a redução de movimento do sistema operacional ativa (alinhado ao #174), preservando a pausa automática ao perder o foco ou ocultar a janela (#215, obrigado a @Myoontyee)
+
+### v2.19.3
+
+**Correções**
+- `sync` Corrige a execução imediata de sincronização em `scripts/sync.mjs` ao passar `set-dir --disable` ou `add-ssh --disable`; serializa as exportações de snapshots locais no coordenador de sincronização e verifica novamente o sinalizador de ativação e a versão da configuração antes de publicar (#180, obrigado a @csszyft)
+- `quota` Deixa de descartar solicitações de modelos sem preço das contagens de tokens, contagens de solicitações e pontos de verificação para que modelos recém-adicionados não acionem detecção falsa de lacuna remota; mantém as estimativas de tokens ativas enquanto pausa a extrapolação em USD até que os preços estejam disponíveis (#182, obrigado a @csszyft)
+- `subagent` Suporta `waitMs: 0` e `async: true` em `external_worker_run` para inicialização imediata não bloqueante e verificação de status sob despacho MCP serial, e impede que um `cwd` omitido recorra ao diretório de instalação do plugin (#183, obrigado a @GavinYeow123)
+
+### v2.19.2
+
+**Novidades**
+- `updates` Adiciona em **Configurações -> Sobre** os dois canais de atualização "Estável" e "Beta" com comparação de pré-lançamentos SemVer 2.0, isolamento de cache por canal, retorno para "Estável" sem downgrade e selos compactos de Beta
+- `progress` Adiciona o subalternador "Mostrar esfera de status 3D" (`progressOrb`) em "Progresso de tarefas" para desativar o canvas da esfera 3D e encerrar seu loop de animação de forma limpa, sem deslocamentos de layout (#205, obrigado a @lkw0831)
+
+**Correções**
+- `updates` Recorre automaticamente ao proxy do sistema operacional (Windows/macOS/Linux) quando o proxy sem TUN do Powertools e os proxies de ambiente não estiverem definidos, com fallback automático para conexão direta caso o proxy do sistema esteja inacessível (#203, obrigado a @notsoabstract)
+- `sidebar` Corrige os cartões de prévia de resposta ao passar o mouse na barra lateral que ficavam travados abertos ao sair em até 150ms ou sobre alvos fora da linha, adicionando verificações de limites no movimento do ponteiro e limpeza de cartões órfãos (#207, obrigado a @Hibioru421)
+- `sidebar` Corrige o problema em que "Ocultar o indicador nativo de quatro pontos" não ocultava o indicador do grupo de monitoramento nem os indicadores das linhas ativas de subtarefas e subagentes (#202, obrigado a @foreverchen9)
+- `host` Adiciona impressão digital de conteúdo `bundleHash` à injeção ao vivo para que reinstalações por sobrescrita da mesma versão recarreguem a interface imediatamente sem reiniciar
+
+### v2.19.1
+
+**Novidades**
+- `custom-css` Adiciona um editor persistente de CSS personalizado (`custom.css`) opcional (desativado por padrão) com recarregamento instantâneo e assistente de prompts de IA (#184 / PR #187, obrigado a `@csszyft`)
+- `subagent` Adiciona botão flutuante "Citar" ao selecionar texto com chips de citação no campo de continuação, grupos nativos recolhíveis de ferramentas, cache LRU de detalhes com 24 itens e botão para limpar concluídos (PR #185, obrigado a `@csszyft`)
+- `subagent` Adiciona streaming SSE via API direta nos 4 protocolos com timeouts/tentativas de heartbeat e compactação automática de contexto com catálogo de janelas de contexto por modelo (PR #185, obrigado a `@csszyft`)
+- `turn-meta` Exibe o custo de turnos manuais isolados de `/compact` alinhado à direita sob o balão do usuário e filtra gerações vazias, com falha ou 429 para evitar distorções nas estimativas de compactação (PR #190, obrigado a `@csszyft`)
+- `updates` Localiza as notas de versão em **Configurações -> Sobre** para todos os 12 idiomas a partir de `docs/README_<LANG>.md` com fallback bilíngue e carregamento sob demanda não bloqueante (PR #198, obrigado a `@nhattuan612`)
+
+**Correções**
+- `update` Desacopla a validação de pacotes entre versões (`crossVersion`), exibe erros de atualização em vez de travar em "Baixando...", adiciona `update-worker.log` com falha rápida quando o worker morre e inclui um botão de fechar no banner de download da atualização (#177, #193, #197 / PR #191, obrigado a `@jakero`)
+- `subagent` Limita estritamente a visão geral à direita e a barra lateral acoplada de subagentes do Powertools à conversa ativa (ocultando automaticamente ao alternar para sessões vazias, com restauração por conversa e alternador inline "Atual / Todos"), reforça a atribuição concorrente de sessão pai, corrige o recorte dos cantos dos balões do usuário e o estouro horizontal flex, e usa ícones SVG inline para "Citar" e "Pesquisa na web"
+- `subagent` Corrige a detecção do shim global `codex.exe` do npm no Windows com dica de ACL da Store MSIX (#176 / PR #186, obrigado a `@GavinYeow123`), remove limites fixos de `maxTokens` com proteção contra raciocínio vazio (PR #178, obrigado a `@csszyft`), preserva `thoughtSignature` do Gemini e `functionCall.id` nativo com marcação explícita `syntheticId` (#181 / PR #194, obrigado a `@BigApple12138`), e permite endpoints `http://` diretos para provedores de IA personalizados (#201)
+- `ssh` & `translate` Restaura a exportação ausente `reconnectSshWindow` em `lib/native-client.js` (#170 / PR #171, obrigado a `@qimengdunjia`), `useCache`/`kind: 'title'` em `lib/translator.mjs` e a sincronização de configurações do Sidecar (PR #175, obrigado a `@everlst`)
+- `accounts` Reforça a segurança do reinício no Windows (verificações de Junction/reparse-point, validação de recibo, mutex `runSwitchExclusive` e distinção do código Win32 `1168`) e preserva rascunhos não enviados do campo de entrada entre reinícios de troca de conta sem VBScript (#188 / PR #189, obrigado a `@csszyft`)
+- `ui` & `i18n` Remove títulos de seção duplicados nas configurações Beta ("Tradução" / "Assistência e agentes"), corrige o corte por flex-shrink nas configurações do QuickPopover, corrige a sobreposição das colunas de data/hora e modelo na tabela "Solicitações" em todos os idiomas (PR #199, obrigado a `@jakero`) e completa as traduções ausentes da interface nativa em todos os 12 idiomas (PR #192, obrigado a `@Assistest`)
+
 ### v2.19.0
 
 **Novidades**

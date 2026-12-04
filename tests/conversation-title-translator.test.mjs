@@ -7,11 +7,13 @@ import { tmpdir } from 'node:os';
 import {
   callConversationService,
   createConversationTitleAutoRenamer,
+  extractConversationTitle,
   isConversationTitlePlaceholder,
   resolveConversationServiceConfig,
   sanitizeTranslatedTitle,
   shouldSkipConversationTitle
 } from '../lib/conversation-title-translator.mjs';
+import { createThinkingTranslator } from '../lib/translator.mjs';
 
 test('resolveConversationServiceConfig strictly accepts loopback endpoints with non-empty CSRF token and rejects SSRF/spoofing', () => {
   assert.deepEqual(
@@ -572,4 +574,291 @@ test('AI engine validation, retry cap, toggle watermark advancement, and stop li
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('createThinkingTranslator supports useCache: false and kind: title for free and AI engines without touching thinking cache', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-translator-title-'));
+  try {
+    const cacheFile = join(dir, 'thinking-translate-cache.json');
+    let freeCalls = 0;
+    const freeFetcher = async (_url, init) => {
+      freeCalls += 1;
+      const body = JSON.parse(init.body);
+      const rawHtml = body[0][0][0];
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        async json() { return [[`ZH#${freeCalls}:${rawHtml}`], ['en']]; },
+        async text() { return JSON.stringify([[`ZH#${freeCalls}:${rawHtml}`], ['en']]); }
+      };
+    };
+
+    const translator = createThinkingTranslator({ dataDir: dir, fetcher: freeFetcher });
+
+    // 1. Free engine with useCache: false never writes disk cache or memory cache, and repeats network call
+    const free1 = await translator.translate({
+      text: 'Fix SSH account reconnect fallback',
+      targetLang: 'zh-CN',
+      engine: 'free',
+      stream: false,
+      useCache: false,
+      kind: 'title'
+    });
+    assert.equal(free1.ok, true);
+    assert.equal(free1.cached, false);
+    assert.equal(free1.text, 'ZH#1:Fix SSH account reconnect fallback');
+    assert.equal(translator.cacheSize(), 0);
+    assert.equal(existsSync(cacheFile), false);
+
+    const free2 = await translator.translate({
+      text: 'Fix SSH account reconnect fallback',
+      targetLang: 'zh-CN',
+      engine: 'free',
+      stream: false,
+      useCache: false,
+      kind: 'title'
+    });
+    assert.equal(free2.cached, false);
+    assert.equal(free2.text, 'ZH#2:Fix SSH account reconnect fallback');
+    assert.equal(freeCalls, 2);
+    assert.equal(translator.cacheSize(), 0);
+    assert.equal(existsSync(cacheFile), false);
+
+    // 2. Even when an entry is already cached via default thinking translation, useCache: false bypasses cache read
+    const cachedThinking = await translator.translate({
+      text: 'Fix SSH account reconnect fallback',
+      targetLang: 'zh-CN',
+      engine: 'free',
+      stream: false
+    });
+    assert.equal(cachedThinking.cached, false);
+    assert.equal(cachedThinking.text, 'ZH#3:Fix SSH account reconnect fallback');
+    assert.equal(translator.cacheSize(), 1);
+    assert.equal(existsSync(cacheFile), true);
+
+    const bypassed = await translator.translate({
+      text: 'Fix SSH account reconnect fallback',
+      targetLang: 'zh-CN',
+      engine: 'free',
+      stream: false,
+      useCache: false,
+      kind: 'title'
+    });
+    assert.equal(bypassed.cached, false);
+    assert.equal(bypassed.text, 'ZH#4:Fix SSH account reconnect fallback');
+    assert.equal(translator.cacheSize(), 1);
+
+    // 3. AI engine with kind: 'title' uses single-line title system prompt, caps maxTokens at 256, and skips cache when useCache: false
+    const aiRequests = [];
+    const aiFetcher = async (_url, init) => {
+      const body = JSON.parse(init.body);
+      aiRequests.push(body);
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        async json() { return { choices: [{ message: { content: `标题#${aiRequests.length}` } }] }; },
+        async text() { return JSON.stringify({ choices: [{ message: { content: `标题#${aiRequests.length}` } }] }); }
+      };
+    };
+
+    const aiTitleDefaultMax = await translator.translate({
+      text: 'Refactor sidebar title renamer',
+      targetLang: 'zh-CN',
+      engine: 'ai',
+      stream: false,
+      useCache: false,
+      kind: 'title',
+      contextPrev: 'Should not appear in title system prompt',
+      aiConfig: {
+        provider: 'openai',
+        baseUrl: 'https://api.openai.com/v1',
+        model: 'gpt-4o-mini',
+        apiKey: 'sk-title-test',
+        fetcher: aiFetcher
+      }
+    });
+    assert.equal(aiTitleDefaultMax.ok, true);
+    assert.equal(aiTitleDefaultMax.cached, false);
+    assert.equal(aiTitleDefaultMax.text, '标题#1');
+    assert.equal(translator.cacheSize(), 1, 'AI title translation with useCache: false must not insert into thinking cache');
+    const titleSysPrompt = aiRequests[0].messages.find(m => m.role === 'system')?.content || '';
+    assert.match(titleSysPrompt, /short conversation title/i);
+    assert.match(titleSysPrompt, /single line/i);
+    assert.doesNotMatch(titleSysPrompt, /reasoning trace/i);
+    assert.doesNotMatch(titleSysPrompt, /Should not appear in title system prompt/);
+    assert.equal(aiRequests[0].max_tokens, 256);
+
+    // Larger aiConfig.maxTokens is clamped to 256 for kind: 'title'
+    await translator.translate({
+      text: 'Refactor sidebar title renamer',
+      targetLang: 'zh-CN',
+      engine: 'ai',
+      stream: false,
+      useCache: false,
+      kind: 'title',
+      aiConfig: {
+        provider: 'openai',
+        baseUrl: 'https://api.openai.com/v1',
+        model: 'gpt-4o-mini',
+        apiKey: 'sk-title-test',
+        maxTokens: 2048,
+        fetcher: aiFetcher
+      }
+    });
+    assert.equal(aiRequests[1].max_tokens, 256);
+
+    // Smaller aiConfig.maxTokens is preserved for kind: 'title'
+    await translator.translate({
+      text: 'Refactor sidebar title renamer',
+      targetLang: 'zh-CN',
+      engine: 'ai',
+      stream: false,
+      useCache: false,
+      kind: 'title',
+      aiConfig: {
+        provider: 'openai',
+        baseUrl: 'https://api.openai.com/v1',
+        model: 'gpt-4o-mini',
+        apiKey: 'sk-title-test',
+        maxTokens: 128,
+        fetcher: aiFetcher
+      }
+    });
+    assert.equal(aiRequests[2].max_tokens, 128);
+
+    // Default kind: 'thinking' preserves reasoning-trace prompt, contextPrev, maxTokens 2048, and writes cache
+    const aiThinking = await translator.translate({
+      text: 'Inspecting cache invariants across translation modes.',
+      targetLang: 'zh-CN',
+      engine: 'ai',
+      stream: false,
+      contextPrev: 'Previous paragraph terminology',
+      aiConfig: {
+        provider: 'openai',
+        baseUrl: 'https://api.openai.com/v1',
+        model: 'gpt-4o-mini',
+        apiKey: 'sk-title-test',
+        fetcher: aiFetcher
+      }
+    });
+    assert.equal(aiThinking.ok, true);
+    assert.equal(aiThinking.cached, false);
+    const thinkingSysPrompt = aiRequests[3].messages.find(m => m.role === 'system')?.content || '';
+    assert.match(thinkingSysPrompt, /AI reasoning trace/i);
+    assert.match(thinkingSysPrompt, /Previous paragraph terminology/);
+    assert.equal(aiRequests[3].max_tokens, 2048);
+    assert.equal(translator.cacheSize(), 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('sidecars/inspector/main.mjs wires betaSidebarTitleTranslateSince, syncTitleRenamer, and paths.home for updateStatus', () => {
+  const mainSrc = readFileSync(new URL('../sidecars/inspector/main.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(mainSrc, /updateStatus\(\s*undefined\b/);
+  assert.match(mainSrc, /update:\s*updateStatus\(paths\.home,\s*version\)/);
+  assert.match(mainSrc, /onUpdateStatus:\s*\(\)\s*=>\s*updateStatus\(paths\.home,\s*version\)/);
+  assert.match(mainSrc, /betaSidebarTitleTranslateSince\s*=\s*Date\.now\(\)/);
+  assert.match(mainSrc, /stop\.syncTitleRenamer\?\.\(\)/);
+});
+
+
+test('Issue #304: falls back to state.summary when annotations.title is empty, skips pinned conversations, and expands/retries title maxTokens for reasoning models', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-title-304-'));
+  try {
+    const t0 = Date.parse('2026-12-02T10:00:00Z');
+    const createdIso = '2026-12-02T10:05:00Z';
+    const convs = new Map([
+      ['conv-summary-only', { id: 'conv-summary-only', metadata: { createTime: createdIso }, annotations: { title: '' }, state: { summary: 'Refactor quota pace bar' } }],
+      ['conv-pinned', { id: 'conv-pinned', metadata: { createTime: createdIso }, annotations: { title: 'Pinned English Title', pinned: true } }]
+    ]);
+    const updates = [];
+    const fetcher = async (url, init) => {
+      const body = JSON.parse(String(init?.body || '{}'));
+      if (String(url).endsWith('/ListConversations')) {
+        return { ok: true, status: 200, async json() { return { conversations: [...convs.values()] }; } };
+      }
+      if (String(url).endsWith('/GetConversation')) {
+        return { ok: true, status: 200, async json() { return { conversation: convs.get(body.conversationId) }; } };
+      }
+      if (String(url).endsWith('/UpdateConversation')) {
+        updates.push(body);
+        const existing = convs.get(body.conversationId);
+        if (existing) existing.annotations = { ...existing.annotations, ...body.annotations };
+        return { ok: true, status: 200, async json() { return { ok: true }; } };
+      }
+      return { ok: false, status: 404, async json() { return {}; } };
+    };
+
+    const renamer = createConversationTitleAutoRenamer({
+      dataDir: dir,
+      env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:42000', ANTIGRAVITY_CSRF_TOKEN: 'tok-304' },
+      getSettings: () => ({ enabled: true, betaSidebarTitleTranslate: true, betaSidebarTitleTranslateSince: t0, language: 'zh-CN' }),
+      translator: { async translate({ text }) { return { ok: true, text: `已译 ${text}` }; } },
+      fetcher,
+      pollIntervalMs: 0,
+      now: () => t0 + 10_000
+    });
+
+    const res = await renamer.pollOnce();
+    assert.equal(res.ok, true);
+    assert.equal(res.renamed, 1);
+    assert.equal(convs.get('conv-summary-only').annotations.title, '已译 Refactor quota pace bar');
+    assert.equal(convs.get('conv-pinned').annotations.title, 'Pinned English Title');
+    assert.equal(updates.length, 1);
+
+    // Reasoning model gets 2048 budget directly; non-reasoning model returning empty content retries at 2048
+    const aiPayloads = [];
+    const aiTranslator = createThinkingTranslator({
+      fetcher: async (_url, init) => {
+        const body = JSON.parse(String(init?.body || '{}'));
+        aiPayloads.push(body);
+        const content = body.max_tokens < 2048 ? '' : '重构限额节奏条';
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({ choices: [{ message: { content }, finish_reason: content ? 'stop' : 'length' }] });
+          }
+        };
+      }
+    });
+
+    const retryRes = await aiTranslator.translate({
+      text: 'Refactor quota pace bar',
+      targetLang: 'zh-CN',
+      engine: 'ai',
+      kind: 'title',
+      stream: false,
+      useCache: false,
+      aiConfig: { provider: 'openai', baseUrl: 'https://api.example.com/v1', model: 'custom-model', apiKey: 'sk-test' }
+    });
+    assert.equal(retryRes.text, '重构限额节奏条');
+    assert.deepEqual(aiPayloads.map(p => p.max_tokens), [256, 2048]);
+
+    aiPayloads.length = 0;
+    const reasoningRes = await aiTranslator.translate({
+      text: 'Refactor quota pace bar',
+      targetLang: 'zh-CN',
+      engine: 'ai',
+      kind: 'title',
+      stream: false,
+      useCache: false,
+      aiConfig: { provider: 'openai', baseUrl: 'https://api.example.com/v1', model: 'deepseek-r1', apiKey: 'sk-test' }
+    });
+    assert.equal(reasoningRes.text, '重构限额节奏条');
+    assert.deepEqual(aiPayloads.map(p => p.max_tokens), [2048]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test('auto-commit trajectories have no title eligible for translation', () => {
+  const annotations = { title: 'Write a commit message' };
+  assert.equal(extractConversationTitle({ trajectoryType: 23, annotations }), '');
+  assert.equal(extractConversationTitle({ conversation: { metadata: { trajectoryType: 23 }, annotations } }), '');
+  assert.equal(extractConversationTitle({ trajectoryType: 22, annotations }), annotations.title);
 });
