@@ -1406,6 +1406,7 @@ test('inline edit capture-phase Enter and Send click revert and resend directly 
   assert.equal(seenSnaps.length, 1);
   assert.equal(seenSnaps[0].authUrl, 'https://accounts.google.com/o/oauth2/v2/auth?state=2');
   disposeSub();
+  context.__agyPowertools={settings:{localStatsOnly:false}};
   adapter.cancelAccountLogin();
   assert.equal(cancelledLogin, 1);
 

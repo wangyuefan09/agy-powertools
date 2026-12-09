@@ -46,6 +46,7 @@ test('local-only adapter also blocks new auth-code login paths and excludes clou
   reads=0;
   await assert.rejects(context.__agyNativeAdapter.switchAccountLoginToAuthCode({openBrowser:true}),/本地统计模式/);
   await assert.rejects(context.__agyNativeAdapter.submitAccountLoginAuthCode('fixture-code'),/本地统计模式/);
+  assert.equal(await context.__agyNativeAdapter.cancelAccountLogin(),false);
   assert.equal(reads,0);
   assert.equal(context.__agyNativeAdapter.cloudCodeService,undefined);
   assert.equal(context.__agyNativeAdapter.retrieveUserQuotaSummary,undefined);
