@@ -14824,3 +14824,19 @@ test('Overview renders the Codex row only with both options and keeps the collap
   quota = null;
   assert.equal(panels.OverviewQuota(), null);
 });
+
+
+test('2.39 closed-scope conversation menu is extended and restored through the hook registry',()=>{
+  const p=page(true);
+  const original=()=>[{id:'native'}];
+  const hooks={closedMenu:original};
+  p.context.dq=()=>null;
+  p.context.__agyScopeHooks=hooks;
+  p.context.__agyNativeBindings={names:{menu:'closedMenu'}};
+  vm.runInContext(source,p.context);
+  assert.notEqual(hooks.closedMenu,original);
+  assert.equal(p.context.closedMenu,undefined);
+  assert.equal(hooks.closedMenu('conversation',{}).some(item=>item.id==='native'),true);
+  p.context.__agyPowertools.dispose();
+  assert.equal(hooks.closedMenu,original);
+});

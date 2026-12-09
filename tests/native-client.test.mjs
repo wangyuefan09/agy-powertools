@@ -1646,3 +1646,30 @@ test('running conversations expose named real side questions with individual sta
   summaries['sq-run'].terminationReason = 2;
   assert.deepEqual(Array.from(adapter.runningConversations()[0].sideQuestions, item => item.id), ['sq-wait']);
 });
+
+
+test('2.39 closed-scope hooks apply request overrides and restore originals without creating globals',()=>{
+  const original={checkpointConfig:{enabled:true},plannerConfig:{noToolExplanation:true}};
+  const nativeResolve=()=>original,nativeSegment=()=>({body:{type:'collapsible'}});
+  const service={forkConversation(){},sendUserCascadeMessage:payload=>payload};
+  const element={'__reactFiber$fixture':{tag:10,type:{},memoizedProps:{value:service},return:null}};
+  const hooks={closedResolve:nativeResolve,closedSegment:nativeSegment};
+  const context=vm.createContext({document:{querySelector:()=>element},__agyScopeHooks:hooks,
+    __agyNativeBindings:{names:{resolve:'closedResolve',segment:'closedSegment'}},
+    I:{},tc:(_,value)=>structuredClone(value),Wb:(_,value)=>value});
+  vm.runInContext(readFileSync(new URL('../lib/native-client.js',import.meta.url),'utf8'),context);
+  const adapter=context.__agyNativeAdapter;
+  adapter.setContextLimit(1000000);adapter.setStageUpdates(true);
+  assert.equal(hooks.closedResolve().checkpointConfig.maxTokenLimit,1000000);
+  assert.notEqual(hooks.closedSegment,nativeSegment);
+  assert.equal(context.closedResolve,undefined);
+  assert.equal(context.closedSegment,undefined);
+  adapter.setEnabled(false);
+  assert.equal(hooks.closedResolve,nativeResolve);
+  assert.equal(hooks.closedSegment,nativeSegment);
+  adapter.setEnabled(true);
+  assert.equal(hooks.closedResolve().checkpointConfig.maxTokenLimit,1000000);
+  adapter.dispose();
+  assert.equal(hooks.closedResolve,nativeResolve);
+  assert.equal(hooks.closedSegment,nativeSegment);
+});
