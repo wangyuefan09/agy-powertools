@@ -2,14 +2,17 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getAppDataDir, listRecentConversations, resolveConversationId, parseSessionData, exportTranscript } from '../../lib/session-parser.mjs';
+import { flushPendingAnalyticsWrites } from '../../lib/analytics.mjs';
 import { startNativeIntegration } from '../../lib/native-host.mjs';
 import { serveRuntime } from '../../lib/runtime-control.mjs';
+import { handleSidecarExternalWake, isAgentApiWakeAvailable } from '../../lib/external-wakeup.mjs';
 import { installationPaths } from '../../lib/lifecycle.mjs';
 import { createSettingsStore, DEFAULT_SETTINGS } from '../../lib/settings.mjs';
 import { createExchangeRateStore } from '../../lib/pricing.mjs';
 import { configureLaunchers, createColdStartRelaunchCoordinator, isRemoteSshEnvironment, manualLaunchCommand, maybePromptPostUpdateRelaunch, recordDebugPortReady, recordProxyReady, resetProxyAutoRelaunchCircuit, scheduleRelaunchWithDebugPort, verifyRelaunchStarted } from '../../lib/launcher.mjs';
-import { checkProxyPortOpen, inspectProxyRuntime } from '../../lib/proxy.mjs';
+import { checkProxyPortOpen, destroyProxyPools, inspectProxyRuntime } from '../../lib/proxy.mjs';
 import { startSidecarWebUi } from '../../lib/sidecar-ui.mjs';
+import { createLocalHtmlPreviewStore } from '../../lib/local-html-preview.mjs';
 import { checkForUpdates } from '../../lib/updates.mjs';
 import { startUpdate, updateStatus } from '../../lib/update-manager.mjs';
 
@@ -27,12 +30,18 @@ const isDirectRun = (() => {
 
 if (isDirectRun) {
   const paths = installationPaths();
-  updateStatus(paths.home);
+  await updateStatus(paths.home);
   const settings = createSettingsStore(paths.data);
   const fxStore = createExchangeRateStore(paths.data, { home: paths.home, env: process.env });
   const initCurrency = settings.get().currency;
   if (initCurrency && initCurrency !== 'USD') void fxStore.refresh({ currency: initCurrency }).catch(() => {});
   const remoteSsh = isRemoteSshEnvironment();
+  const localHtmlPreview = createLocalHtmlPreviewStore();
+  const isLocalHtmlPreviewEnabled = () => {
+    const current = settings.get();
+    return !remoteSsh && current.enabled === true && current.localHtmlPreview === true;
+  };
+  let sidecarOrigin = '';
   let missingPortPolls = 0, shortcutsHealed = false, everConnectedDebugPort = false;
   const relaunchCoordinator = createColdStartRelaunchCoordinator({
     dataDir: paths.data,
@@ -69,6 +78,7 @@ if (isDirectRun) {
     if (shortcutsHealed) return;
     shortcutsHealed = true;
     const run = () => {
+      if (settings.get().enabled === false) return;
       if (relaunchCoordinator.isScheduled()) return;
       if (relaunchCoordinator.isProxyProbeInFlight()) {
         const waitTimer = setTimeout(run, 250);
@@ -91,9 +101,13 @@ if (isDirectRun) {
   }
   const stop = startNativeIntegration({
     parseSessionData,
+    settings,
+    localHtmlPreview,
+    getSidecarOrigin: () => sidecarOrigin,
     dataDir: paths.data,
     fxStore,
     home: paths.home,
+    onStatus: message => console.log(`[${new Date().toISOString()}] ${message}`),
     onDebugPortReady() {
       const wasConnected = everConnectedDebugPort;
       everConnectedDebugPort = true;
@@ -121,9 +135,10 @@ if (isDirectRun) {
     },
     onMissingDebugPort() {
       if (remoteSsh || everConnectedDebugPort) return;
+      const current = settings.get();
+      if (current.enabled === false) return;
       missingPortPolls++;
       scheduleHealLaunchers();
-      const current = settings.get();
       if (current.enabled !== false && missingPortPolls >= 2) {
         if (process.platform === 'darwin' && current.macAutoRelaunch !== false) {
           const autoRes = relaunchCoordinator.attemptMac({
@@ -145,8 +160,8 @@ if (isDirectRun) {
   const closeWebUi = await startSidecarWebUi({
     version,
     getStatus: async () => {
-      const current = settings.get();
       const health = await stop.health();
+      const current = settings.get();
       return {
         healthy: health.healthy,
         compatibilityError: health.compatibilityError || '',
@@ -156,10 +171,11 @@ if (isDirectRun) {
         language: current.language || DEFAULT_SETTINGS.language,
         platform: process.platform,
         macAutoRelaunch: current.macAutoRelaunch !== false,
+        officePreview: !remoteSsh && current.enabled !== false && current.officePreview === true,
         mode: remoteSsh ? 'ssh-remote' : 'local',
         manualCommand: remoteSsh ? '' : manualLaunchCommand({ home: paths.home }),
         proxy: remoteSsh ? null : inspectProxyRuntime(current, process.env),
-        update: updateStatus(paths.home, version)
+        update: await updateStatus(paths.home, version)
       };
     },
     onRelaunch: async () => {
@@ -181,7 +197,9 @@ if (isDirectRun) {
         nextPatch.betaSidebarTitleTranslateSince = Date.now();
       }
       const next = settings.set(nextPatch);
+      if (!next.enabled || !next.localHtmlPreview) localHtmlPreview.clear();
       if (prev.betaThinkingTranslate && !next.betaThinkingTranslate) stop.purgeTranslateCache?.();
+      if ((prev.officePreview && !next.officePreview) || (prev.enabled && !next.enabled)) stop.disposeOfficePreview?.();
       stop.syncTitleRenamer?.();
       if (next.currency && next.currency !== 'USD') void fxStore.refresh({ currency: next.currency }).catch(() => {});
       return next;
@@ -194,8 +212,49 @@ if (isDirectRun) {
       if (settings.get().localStatsOnly) throw new Error('本地统计模式请通过已审核的本地安装包更新');
       return startUpdate({ currentVersion: version, expectedVersion, channel: settings.get().updateChannel, home: paths.home });
     },
-    onUpdateStatus: () => updateStatus(paths.home, version)
+    onUpdateStatus: () => updateStatus(paths.home, version),
+    handleLocalHtmlPreviewRequest: (req, res) => localHtmlPreview.handleRequest(req, res, isLocalHtmlPreviewEnabled),
+    getAllowedWorkspaceRoots: () => remoteSsh ? [] : stop.getAllowedWorkspaceRoots(),
+    isOfficePreviewEnabled: () => !remoteSsh && Boolean(settings.get().enabled && settings.get().officePreview)
   }).catch(() => async () => {});
-  const close = await serveRuntime({ directory: join(paths.data, 'runtime'), version, stop, health: stop.health });
-  for (const event of ['SIGINT', 'SIGTERM']) process.on(event, async () => { await stop(); await closeWebUi(); await close(); process.exit(0); });
+  sidecarOrigin = closeWebUi.origin || '';
+  const stopWithFlush = async opts => {
+    try {
+      await stop(opts);
+    } finally {
+      destroyProxyPools();
+      await flushPendingAnalyticsWrites({ timeoutMs: 2000 });
+    }
+  };
+  const runtimeHealth = async () => ({
+    ...(await stop.health()),
+    externalWakeCapable: isAgentApiWakeAvailable(process.env)
+  });
+  const close = await serveRuntime({
+    directory: join(paths.data, 'runtime'),
+    version,
+    stop: stopWithFlush,
+    health: runtimeHealth,
+    onExternalWake: ({ batchId, generation, wakeToken }) => handleSidecarExternalWake({
+      dataDir: paths.data,
+      batchId,
+      generation,
+      wakeToken,
+      env: process.env
+    })
+  });
+  let shuttingDown = false;
+  for (const event of ['SIGINT', 'SIGTERM']) {
+    process.on(event, async () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      try {
+        await stopWithFlush();
+        await closeWebUi();
+        await close();
+      } finally {
+        process.exit(0);
+      }
+    });
+  }
 }

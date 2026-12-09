@@ -27,7 +27,7 @@ test('language preferences persist separately, migrate old combined settings, an
     const source = nativeSource('https://127.0.0.1:1234', [], { dataDir: dir, settingsObj: store.get() });
     assert.match(source, /globalThis\.__agyHostLocalePack=\{"lang":"ja"/);
     const swarm = swarmI18nSource(store.get(), { dataDir: dir });
-    assert.match(swarm, /"language":"ja"/);
+    assert.match(swarm, /"hostLanguage":"ja"/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

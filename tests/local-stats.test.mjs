@@ -37,3 +37,23 @@ test('local-only adapter refuses login before touching the native auth service',
   await assert.rejects(context.__agyNativeAdapter.startAccountLogin(), /本地统计模式/);
   assert.equal(reads, 0);
 });
+
+
+test('local-only adapter also blocks new auth-code login paths and excludes cloud quota adapters', async () => {
+  let reads=0;
+  const context=vm.createContext({document:{querySelector(){reads++;throw new Error('auth must not be accessed');}}});
+  vm.runInContext(readFileSync(new URL('../lib/native-client.js',import.meta.url),'utf8'),context);
+  reads=0;
+  await assert.rejects(context.__agyNativeAdapter.switchAccountLoginToAuthCode({openBrowser:true}),/本地统计模式/);
+  await assert.rejects(context.__agyNativeAdapter.submitAccountLoginAuthCode('fixture-code'),/本地统计模式/);
+  assert.equal(reads,0);
+  assert.equal(context.__agyNativeAdapter.cloudCodeService,undefined);
+  assert.equal(context.__agyNativeAdapter.retrieveUserQuotaSummary,undefined);
+});
+
+
+test('local profile keeps telemetry and new external wakeup hook disabled', () => {
+  const hooks=JSON.parse(readFileSync(new URL('../hooks.json',import.meta.url),'utf8'));
+  assert.equal(hooks['agy-powertools-telemetry'].enabled,false);
+  assert.equal(hooks['agy-powertools/external-wakeup'].enabled,false);
+});

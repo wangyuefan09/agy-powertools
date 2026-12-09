@@ -376,7 +376,12 @@ if (phase === 'restore') process.exitCode = Number(process.env.RESTORE_STATUS ||
   assert.equal(captured.env.AGY_SWITCH_EMAIL, options.credentialSwitch.expectedEmail);
   assert.equal(captured.env.AGY_ONBOARDING_EMAIL, options.credentialSwitch.expectedEmail);
   assert.equal(captured.env.AGY_SWITCH_FAILURE_REASON, undefined);
+  assert.equal(captured.command, '/bin/sh');
   const script = captured.args[1];
+  assert.ok(script.includes('/bin/ps -axww -o pid=,comm='));
+  assert.ok(!script.includes('/bin/ps -axo'));
+  assert.ok(!script.includes('pid=,args='));
+  assert.match(script, /\(\n[\s\S]+\n\) <\/dev\/null >\/dev\/null 2>&1 &$/);
   assert.ok(script.indexOf('kill -TERM $main_pids') < script.indexOf('switch_worker restore'));
   assert.ok(!script.includes('agy.onboarding.lastLoginUsername'));
   assert.ok(!script.includes(options.credentialSwitch.expectedEmail));
@@ -401,9 +406,13 @@ if (phase === 'restore') process.exitCode = Number(process.env.RESTORE_STATUS ||
   }).reason, 'account-switch-pending');
 
   if (process.platform !== 'win32') {
+    const syntax = spawnSync('/bin/sh', ['-n', '-c', script], { encoding: 'utf8' });
+    assert.equal(syntax.status, 0, syntax.stderr);
     const openStub = join(root, 'open');
     writeFileSync(openStub, '#!/bin/sh\nif [ -n "$AGY_SWITCH_EMAIL$AGY_SWITCH_HASH$AGY_ONBOARDING_EMAIL$AGY_RELAUNCH_TARGET" ]; then exit 3; fi\necho open >> "$TRACE_FILE"\ntest -z "$FAIL_OPEN"\n', { mode: 0o700 });
-    const harness = script.replaceAll('/bin/ps ', '/usr/bin/true ').replaceAll('/usr/bin/open ', '"$OPEN_STUB" ').replace('sleep 1.0', ':');
+    const syncScript = script.replace(/\)\s*<\/dev\/null >\/dev\/null 2>&1 &$/, ')');
+    assert.notEqual(syncScript, script);
+    const harness = syncScript.replaceAll('/bin/ps ', '/usr/bin/true ').replaceAll('/usr/bin/open ', '"$OPEN_STUB" ').replace('sleep 1.0', ':');
     const cases = [
       [{}, 0, ['restore', 'open', 'launched']],
       [{ RESTORE_STATUS: '1' }, 1, ['restore', 'open']],
@@ -465,7 +474,11 @@ test('macOS relaunch script uses staged graceful shutdown, monitors full Content
 
     const script = spawned[0].args[1];
     assert.ok(script.includes("trap '' HUP TERM"));
-    assert.ok(script.includes('/bin/ps -axo pid=,args='));
+    assert.ok(script.includes('/bin/ps -axww -o pid=,comm='));
+    assert.ok(!script.includes('/bin/ps -axo'));
+    assert.ok(!script.includes('pid=,args='));
+    assert.ok(script.includes('tolower('));
+    assert.match(script, /\(\n[\s\S]+\n\) <\/dev\/null >\/dev\/null 2>&1 &$/);
     assert.ok(script.includes('-v self="$$"'));
     assert.ok(script.includes('pid != self'));
     assert.ok(script.includes('main_pids=$(bundle_pids "$AGY_RELAUNCH_TARGET/Contents/MacOS/")'));
@@ -490,6 +503,8 @@ test('macOS relaunch script uses staged graceful shutdown, monitors full Content
       spawnProcess(cmd, args, opts) { proxySpawned.push({ cmd, args, opts }); return { unref() {} }; }
     });
     const proxyScript = proxySpawned[0].args[1];
+    assert.ok(proxyScript.includes('/bin/ps -axww -o pid=,comm='));
+    assert.match(proxyScript, /\(\n[\s\S]+\n\) <\/dev\/null >\/dev\/null 2>&1 &$/);
     assert.ok(!proxyScript.includes('/usr/bin/open -n'));
     assert.ok(proxyScript.includes('/usr/bin/open -a "$target" "$@" --args --remote-debugging-port=0'));
     assert.ok(proxyScript.includes('|| /usr/bin/open -a "$target" --args --remote-debugging-port=0'));
@@ -719,7 +734,9 @@ test('openLocalFile dispatches platform commands and blocks runnable Windows fil
     writeFileSync(script, 'console.log(1)', 'utf8');
     const calls = [];
     const fakeSpawn = (cmd, args, opts) => {
-      calls.push({ cmd, args, opts });
+      assert.equal(opts.env?.ELECTRON_RUN_AS_NODE, undefined);
+      const { env: _env, ...restOpts } = opts;
+      calls.push({ cmd, args, opts: restOpts });
       return { unref() {} };
     };
 
@@ -2805,4 +2822,59 @@ test('Windows relaunch uses clean non-VBS explorer-cmd -> node-worker chain with
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('openLocalFile and openFileWithApp sanitize Electron and Antigravity env vars (#394)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-open-env-'));
+  try {
+    const file = join(root, 'notes.md');
+    const vsCodeDir = join(root, 'Programs', 'Microsoft VS Code');
+    mkdirSync(vsCodeDir, { recursive: true });
+    const editor = join(vsCodeDir, 'Code.exe');
+    writeFileSync(file, '# hello\n');
+    writeFileSync(editor, '');
+    const dirtyEnv = {
+      PATH: root,
+      USER_KEEP: '1',
+      ELECTRON_RUN_AS_NODE: '1',
+      NODE_OPTIONS: '--max-old-space-size=4096',
+      ANTIGRAVITY_CSRF_TOKEN: 'secret-token',
+      ANTIGRAVITY_SIDECAR_TOKEN: 'sidecar-secret',
+      AGY_POWERTOOLS_VERSION: '2.20.0'
+    };
+
+    const seen = [];
+    await openLocalFile(pathToFileURL(file).href, {
+      platform: 'win32',
+      env: dirtyEnv,
+      exists: p => p === file,
+      stat: () => ({ isDirectory: () => false }),
+      spawnProcess(cmd, args, opts) { seen.push({ cmd, args, env: opts.env }); }
+    });
+    await openFileWithApp(pathToFileURL(file).href, 'vscode', {
+      home: root,
+      platform: 'win32',
+      env: { ...dirtyEnv, LOCALAPPDATA: root },
+      exists: p => p === file || p === editor,
+      spawnProcess(cmd, args, opts) { seen.push({ cmd, args, env: opts.env }); }
+    });
+    assert.equal(seen.length, 2);
+    for (const call of seen) {
+      assert.equal(call.env.USER_KEEP, '1');
+      assert.equal(call.env.ELECTRON_RUN_AS_NODE, undefined);
+      assert.equal(call.env.NODE_OPTIONS, undefined);
+      assert.equal(call.env.ANTIGRAVITY_CSRF_TOKEN, undefined);
+      assert.equal(call.env.ANTIGRAVITY_SIDECAR_TOKEN, undefined);
+      assert.equal(call.env.AGY_POWERTOOLS_VERSION, undefined);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Issues #444 & #453: inspector sidecar timestamps status logs and skips launcher healing when enabled is false', () => {
+  const mainSrc = readFileSync(join(process.cwd(), 'sidecars', 'inspector', 'main.mjs'), 'utf8');
+  assert.match(mainSrc, /onStatus:\s*message\s*=>\s*console\.log\(`\[\$\{new Date\(\)\.toISOString\(\)\}\] \$\{message\}`\)/);
+  assert.match(mainSrc, /const run = \(\) => \{\s*if \(settings\.get\(\)\.enabled === false\) return;/);
+  assert.match(mainSrc, /onMissingDebugPort\(\) \{\s*if \(remoteSsh \|\| everConnectedDebugPort\) return;\s*const current = settings\.get\(\);\s*if \(current\.enabled === false\) return;\s*missingPortPolls\+\+;\s*scheduleHealLaunchers\(\);/);
 });

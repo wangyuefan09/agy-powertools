@@ -177,7 +177,7 @@ function createSidecarDomSandbox(html, { fetchImpl, clock = Date }) {
     return el;
   };
   for (const id of [
-    'dot', 'state-text', 'title', 'desc', 'compat-box', 'primary-actions', 'relaunch-btn',
+    'dot', 'state-text', 'title', 'desc', 'compat-box', 'primary-actions', 'reenable-btn', 'relaunch-btn',
     'copy-cmd-btn', 'copy-diag-btn', 'cmd-box', 'mac-auto-relaunch-row', 'mac-auto-relaunch-title',
     'mac-auto-relaunch-desc', 'mac-auto-relaunch-toggle', 'feedback', 'update-box',
     'check-update-btn', 'install-update-btn', 'download-link', 'update-feedback', 'update-notes'
@@ -226,6 +226,55 @@ function createSidecarDomSandbox(html, { fetchImpl, clock = Date }) {
   vm.runInContext(scriptCode, ctx);
   return { elements, timeouts, intervals };
 }
+
+test('Paused sidecar card can re-enable Powertools and reveal restart without a debug connection', async t => {
+  let enabled = false;
+  const patches = [];
+  const port = await new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address();
+      server.close(() => resolve(port));
+    });
+  });
+  const close = await startSidecarWebUi({
+    port, token: 'test-tok',
+    getStatus: () => ({ healthy: false, connected: false, enabled, language: 'en' }),
+    onSetSettings: patch => { patches.push(patch); enabled = patch.enabled; return { enabled }; }
+  });
+  t.after(close);
+  const headers = { 'x-sidecar-token': 'test-tok', 'Content-Type': 'application/json' };
+  const fetchSidecar = (path, options) => fetch(close.origin + path, options);
+  for (const patch of [{}, { enabled: 'true' }, { enabled: true, unknown: false }]) {
+    const res = await fetchSidecar('/api/settings', { method: 'POST', headers, body: JSON.stringify(patch) });
+    assert.equal(res.status, 400);
+  }
+  assert.deepEqual(patches, []);
+  const settingsResponses = [];
+  const { elements, intervals } = createSidecarDomSandbox(renderAuxPaneHtml({ language: 'en' }), {
+    async fetchImpl(path, options) {
+      const response = await fetchSidecar(path, options);
+      if (path.startsWith('/api/settings')) settingsResponses.push(await response.clone().json());
+      return response;
+    }
+  });
+  await intervals.find(interval => interval.ms === 3000).fn();
+  const reenable = elements.get('reenable-btn');
+  const restart = elements.get('relaunch-btn');
+  assert.equal(elements.get('title').textContent, 'Powertools is paused');
+  assert.equal(elements.get('primary-actions').hidden, false);
+  assert.equal(reenable.hidden, false);
+  assert.equal(reenable.textContent, 'Re-enable Powertools');
+  assert.equal(restart.hidden, true);
+
+  await reenable.trigger('click');
+  assert.deepEqual(patches, [{ enabled: true }]);
+  assert.deepEqual(settingsResponses, [{ ok: true, enabled: true }]);
+  assert.equal(reenable.hidden, true);
+  assert.equal(restart.hidden, false);
+  assert.equal(restart.textContent, 'Restart to Enable');
+});
 
 test('renderAuxPaneHtml includes relaunchBlocked copy across the tested languages and preserves blocked/timeout feedback across healthy polls', async () => {
   for (const lang of SUPPORTED_LANGUAGES) {
@@ -1378,12 +1427,11 @@ test('Issues #141, #145 & PR #143: native-host exposes proxy autoRelaunchState a
     assert.equal(translateBatchCalls.at(-1).items[0].length, 1000);
     assert.equal(translateBatchCalls.at(-1).maxConcurrency, 4);
 
-    // 6. Strict host gate rejects when betaThinkingTrigger === 'manual'
+    // 6. Issue #271: beta.translateBatch stays allowed when betaThinkingTrigger === 'manual' (and even when betaThinkingTranslate === false)
     await callRpc(9, { method: 'settings.set', settings: { betaThinkingTrigger: 'manual' } });
-    const manualDenied = await callRpc(10, { method: 'beta.translateBatch', items: ['blocked'] });
-    assert.equal(manualDenied.ok, false);
-    assert.equal(manualDenied.code, 'disabled');
-    assert.deepEqual(manualDenied.items, []);
+    const manualAllowed = await callRpc(10, { method: 'beta.translateBatch', items: ['allowed-in-manual'] });
+    assert.equal(manualAllowed.ok, true);
+    assert.equal(manualAllowed.items.length, 1);
 
     // 7. Disabling betaActivityTranslate aborts in-flight activity batch without aborting unrelated thinking request
     await callRpc(11, { method: 'settings.set', settings: { betaThinkingTrigger: 'auto', betaActivityTranslate: true } });
@@ -1401,6 +1449,10 @@ test('Issues #141, #145 & PR #143: native-host exposes proxy autoRelaunchState a
     const thinkDone = await thinkingPromise;
     assert.equal(thinkDone.ok, true);
     assert.equal(thinkDone.text, 'DONE');
+    const disabledDenied = await callRpc(15, { method: 'beta.translateBatch', items: ['blocked'] });
+    assert.equal(disabledDenied.ok, false);
+    assert.equal(disabledDenied.code, 'disabled');
+    assert.deepEqual(disabledDenied.items, []);
   } finally {
     await stop?.();
     globalThis.fetch = fetchBefore;
