@@ -18409,3 +18409,45 @@ test('Issue #470: syncSettings updates an open Hub window on non-conversation ro
 
   p.context.__agyPowertools.dispose();
 });
+
+
+test('custom home dashboard uses render factories on project new-conversation routes and cleans up on disable', async () => {
+  const p=page(true);
+  p.context.location.pathname='/';
+  p.context.location.search='?project=project-home-fixture';
+  p.context.__agyInitialSettings={enabled:true,appearanceHome:true,language:'zh-CN',hostLanguage:'en'};
+  const roots=new Map(),attrs=new Map();
+  p.document.documentElement.setAttribute=(name,value)=>attrs.set(name,value);
+  const element=()=>({
+    isConnected:true,firstElementChild:null,
+    setAttribute(name,value){this[name]=value;},removeAttribute(name){delete this[name];},
+    querySelectorAll:()=>[],insertBefore(node){node.isConnected=true;},
+    classList:{contains:()=>false}
+  });
+  const layout=element(),input=element();
+  const greeting={isConnected:true,parentElement:layout,previousElementSibling:null,nextElementSibling:null,closest:()=>({querySelector:()=>input})};
+  p.document.querySelector=selector=>selector==='[data-testid="home-greeting"]'?greeting:null;
+  p.context.React.createElement=(type,props,...children)=>({type,props,children});
+  p.context.ReactDOM.createRoot=host=>({render(el){roots.set(host.dataset.agyPowertoolsRoot,el);},unmount(){roots.delete(host.dataset.agyPowertoolsRoot);}});
+  p.context.__agyNativeAdapter.wrap=el=>el;
+  p.context.__agyNativeAdapter.installPage=()=>true;
+  const HomeDashboard=()=>null,HomeDecoration=()=>null;
+  p.context.__agyPanels=()=>({HomeDashboard,HomeDecoration,dispose(){}});
+  assert.doesNotThrow(()=>vm.runInContext(source,p.context));
+  assert.equal(roots.get('home-dashboard')?.type,HomeDashboard);
+  assert.equal(roots.get('home-decoration')?.type,HomeDecoration);
+  assert.equal(layout['data-agy-home-layout'],'');
+  assert.equal(input['data-agy-home-input'],'');
+  // Returning to the home route remounts both factories; other routes remove them.
+  p.context.location.pathname='/c/existing-home-fixture';
+  await p.context.__agyPowertools.syncSettings({appearanceHome:false});
+  assert.equal(roots.has('home-dashboard'),false);
+  assert.equal(roots.has('home-decoration'),false);
+  assert.equal(layout['data-agy-home-layout'],undefined);
+  p.context.location.pathname='/';
+  await p.context.__agyPowertools.syncSettings({appearanceHome:true});
+  assert.equal(roots.get('home-dashboard')?.type,HomeDashboard);
+  p.context.__agyPowertools.dispose();
+  assert.equal(roots.has('home-dashboard'),false);
+  assert.equal(roots.has('home-decoration'),false);
+});
