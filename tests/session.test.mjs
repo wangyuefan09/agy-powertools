@@ -109,6 +109,19 @@ test('native integration follows conversation titles and excludes external pages
   assert.equal(findIdentifier({events:[{metadata:{projectId:'source-project'}}]},['projectId']),'source-project');
 });
 
+test('native integration recognizes Antigravity 2.40 HTTP loopback pages without matching external pages', () => {
+  for (const host of ['127.0.0.1', 'localhost', '[::1]']) {
+    for (const path of ['/', '/customizations', '/powertools', '/?project=fixture', '/c/fixture']) {
+      assert.equal(isHubTarget({type:'page',title:'Antigravity',url:`http://${host}:1234${path}`}), true);
+    }
+  }
+  for (const url of ['http://example.com/customizations', 'http://127.0.0.1.example.com/customizations', 'http://192.168.1.2/customizations', 'ftp://127.0.0.1/customizations', 'file:///customizations', 'invalid']) {
+    assert.equal(isHubTarget({type:'page',title:'Antigravity',url}), false);
+  }
+  assert.equal(isHubTarget({type:'iframe',title:'Antigravity',url:'http://127.0.0.1:1234/customizations'}), false);
+  assert.equal(isHubTarget({type:'page',title:'Local Dev App',url:'http://localhost:1234/'}), false);
+});
+
 test('parseSessionData aggregates per-turn model, cache hit rate, tokens, and speed', () => {
   const root = mkdtempSync(join(tmpdir(), 'agy-turn-meta-'));
   const previous = process.env.ANTIGRAVITY_APP_DATA_DIR;

@@ -3,7 +3,26 @@ import assert from 'node:assert/strict';
 import {mkdtempSync,readdirSync,writeFileSync,readFileSync,rmSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
-import {createNativeDeclarationCache,declaredNativeNames} from '../lib/native-cache.mjs';
+import {createServer} from 'node:http';
+import {createNativeDeclarationCache,declaredNativeNames,readLocalBundle} from '../lib/native-cache.mjs';
+
+test('local bundle reader supports Antigravity 2.40 HTTP and retains loopback restrictions',async()=>{
+  const server=createServer((req,res)=>{
+    assert.equal(req.url,'/main.js');
+    if(req.headers['if-none-match']==='"fixture"'){res.writeHead(304);res.end();return;}
+    res.writeHead(200,{'content-type':'application/javascript',etag:'"fixture"'});res.end('var Fixture=1;');
+  });
+  await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
+  try{
+    const origin=`http://127.0.0.1:${server.address().port}`;
+    const result=await readLocalBundle(origin);
+    assert.equal(result.status,200);assert.equal(result.source,'var Fixture=1;');
+    assert.equal((await readLocalBundle(origin,{'If-None-Match':'"fixture"'})).status,304);
+    for(const origin of ['http://example.com','http://127.0.0.1.example.com','http://192.168.1.2','ftp://127.0.0.1']){
+      assert.throws(()=>readLocalBundle(origin),/只支持本机界面/);
+    }
+  }finally{await new Promise(resolve=>server.close(resolve));}
+});
 
 test('component cache reuses validated names across reconnects and processes, but refreshes changed builds',async()=>{
   const directory=mkdtempSync(join(tmpdir(),'agy-component-cache-'));let parses=0;
