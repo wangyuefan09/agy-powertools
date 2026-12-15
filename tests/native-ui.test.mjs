@@ -709,10 +709,10 @@ test('cold-start proxy prompt banner appears on mismatch, handles unreachable po
   assert.equal(bodyChildren.some(el => el.dataset.testid === 'agy-proxy-prompt-banner'), false);
 });
 
-test('native-bindings resolves 2.34.0 notification hook without type:"add" and stays optional when absent', () => {
+test('native-bindings resolves optional notifications and Antigravity 2.41 CompactTooltip', () => {
   const bindingsSource = readFileSync(new URL('../lib/native-bindings.js', import.meta.url), 'utf8');
-  const makeEnv = (toastHook, jcImpl = null) => {
-    const Sy = () => null; Sy.displayName = 'CompactTooltipBaseUi';
+  const makeEnv = (toastHook, jcImpl = null, tooltipName = 'CompactTooltipBaseUi') => {
+    const Sy = () => null; Sy.displayName = tooltipName;
     const ctx = vm.createContext({
       React: {},
       createFileRoute: () => opts => opts,
@@ -759,6 +759,11 @@ test('native-bindings resolves 2.34.0 notification hook without type:"add" and s
   // Absent toast hook degrades gracefully without throwing
   const resolvedNoToast = makeEnv(null);
   assert.equal(resolvedNoToast.bindings.um, undefined);
+
+  const resolved241 = makeEnv(null, null, 'CompactTooltip');
+  assert.equal(resolved241.names.Sy, 'Sy');
+  assert.equal(resolved241.bindings.Sy.displayName, 'CompactTooltip');
+  assert.throws(() => makeEnv(null, null, 'UnrelatedTooltip'), /Sy \(missing\)/);
 
   // 2.35.0 style JC (scrollContainerClassName removed, keeps arrowNavigable + matchTriggerWidth + collisionAvoidance / contentRef.current=)
   const jc235 = function LQ({ arrowNavigable: l, matchTriggerWidth: k, collisionAvoidance: n }) { const y = { contentRef: {} }; y.contentRef.current = l || k || n; return y; };

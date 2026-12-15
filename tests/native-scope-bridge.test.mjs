@@ -167,6 +167,19 @@ test('Antigravity 2.39.0 Closure-IIFE bridge: exports closure bindings, resolves
   assert.equal(resolved.names.sidebarItems, 'm5c');
   assert.equal(resolved.names.tc, 'hd');
 
+  // Antigravity 2.41 renamed the memo-wrapped tooltip without changing its props.
+  const renamedTooltip = await client.send('Runtime.evaluate', {
+    expression: `(() => {
+      globalThis.__agyScopeExports.YG.displayName = 'CompactTooltip';
+      const r = __agyResolveNativeBindings([]);
+      return { name: r.names.Sy, displayName: r.bindings.Sy.displayName };
+    })()`,
+    returnByValue: true
+  });
+  assert.equal(renamedTooltip.exceptionDetails, undefined);
+  assert.equal(renamedTooltip.result.value.name, 'YG');
+  assert.equal(renamedTooltip.result.value.displayName, 'CompactTooltip');
+
   // 4. installClosedBundleHooks installs trampolines into the 'use strict' IIFE closure
   const hookNames = [resolved.names.resolve, resolved.names.segment, resolved.names.menu, resolved.names.sidebarItems];
   const hookRes = await installClosedBundleHooks(client, hookNames);
