@@ -711,7 +711,7 @@ test('cold-start proxy prompt banner appears on mismatch, handles unreachable po
 
 test('native-bindings resolves optional notifications and Antigravity 2.41 CompactTooltip', () => {
   const bindingsSource = readFileSync(new URL('../lib/native-bindings.js', import.meta.url), 'utf8');
-  const makeEnv = (toastHook, jcImpl = null, tooltipName = 'CompactTooltipBaseUi') => {
+  const makeEnv = (toastHook, jcImpl = null, tooltipName = 'CompactTooltipBaseUi', textInput = null) => {
     const Sy = () => null; Sy.displayName = tooltipName;
     const ctx = vm.createContext({
       React: {},
@@ -723,7 +723,7 @@ test('native-bindings resolves optional notifications and Antigravity 2.41 Compa
       GC: () => ({ tooltipPlace: 1, secondaryAction: 1, tag: 'main-row-trigger' }),
       Uy: () => ({ paddingClassName: 1, computedAriaLabel: 1, asChild: 1 }),
       XP: () => ({ onCheckedChange: 1, desc: 'aria-describedby', role:"switch" }),
-      UP: ({label: a}) => ({ rightElement: a, extraContent: 1, descriptionId: 1 }),
+      UP: ({label: a,rightElement: b,extraContent: c,descriptionId: d}) => [a,b,c,d],
       TP: () => 'agy-card bg-transparent rounded-xl border border-border overflow-hidden divide-y divide-border',
       VP: () => ({ headerRight: 1, defaultCollapsed: 1, forceExpanded: 1 }),
       dq: ({name: a}) => ({ cls: 'google-symbols', kind: 'Icon', a }),
@@ -742,7 +742,8 @@ test('native-bindings resolves optional notifications and Antigravity 2.41 Compa
       Wb: x => { const o = Object.create(null); o.$typeName=x.members+'oneof'; return o; },
       IJ: s => { const x = {}; x._dirtyElements=1; x._dirtyLeaves=1; x._parsed=!0; return JSON.parse(s); },
       LN: s => JSON.stringify({ version:1, singleParagraph: s, type:"root" }),
-      ...(toastHook ? { kn: toastHook } : {})
+      ...(toastHook ? { kn: toastHook } : {}),
+      ...(textInput ? { textInput } : {})
     });
     // Ensure resolveFn contains exact matcher literal checkpointConfig=void 0
     vm.runInContext(`resolveFn = function(checkpointConfig=void 0){ const x=Kc(Proto.CascadeConfigSchema, checkpointConfig); return { lookupCustomModelInfo: x, customModelInfoOverride: 1 }; };`, ctx);
@@ -765,6 +766,13 @@ test('native-bindings resolves optional notifications and Antigravity 2.41 Compa
   assert.equal(resolved241.bindings.Sy.displayName, 'CompactTooltip');
   assert.throws(() => makeEnv(null, null, 'UnrelatedTooltip'), /Sy \(missing\)/);
 
+  // 2.43 text inputs forward row props, but do not accept them as their own props.
+  const textInput243 = ({label:a,description:b,value:c,onChange:d}) => row({label:a,rightElement:c,extraContent:d,descriptionId:b});
+  const resolved243 = makeEnv(null, null, 'CompactTooltip', textInput243);
+  assert.equal(resolved243.names.UP, 'UP');
+  const otherRow = ({label:a,rightElement:b,extraContent:c,descriptionId:d}) => [a,b,c,d];
+  assert.throws(() => makeEnv(null, null, 'CompactTooltip', otherRow), /UP \(UP,textInput\)/);
+
   // 2.35.0 style JC (scrollContainerClassName removed, keeps arrowNavigable + matchTriggerWidth + collisionAvoidance / contentRef.current=)
   const jc235 = function LQ({ arrowNavigable: l, matchTriggerWidth: k, collisionAvoidance: n }) { const y = { contentRef: {} }; y.contentRef.current = l || k || n; return y; };
   const resolved235 = makeEnv(toast234, jc235);
@@ -785,7 +793,7 @@ test('native-bindings resolves optional notifications and Antigravity 2.41 Compa
       GC: () => ({ tooltipPlace: 1, secondaryAction: 1, tag: 'main-row-trigger' }),
       Uy: () => ({ paddingClassName: 1, computedAriaLabel: 1, asChild: 1 }),
       XP: () => ({ onCheckedChange: 1, desc: 'aria-describedby', role:"switch" }),
-      UP: ({label: a}) => ({ rightElement: a, extraContent: 1, descriptionId: 1 }),
+      UP: ({label: a,rightElement: b,extraContent: c,descriptionId: d}) => [a,b,c,d],
       TP: () => 'agy-card bg-transparent rounded-xl border border-border overflow-hidden divide-y divide-border',
       VP: () => ({ headerRight: 1, defaultCollapsed: 1, forceExpanded: 1 }),
       dq: ({name: a}) => ({ cls: 'google-symbols', kind: 'Icon', a }),

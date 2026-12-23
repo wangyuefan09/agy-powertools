@@ -62,6 +62,7 @@ test('Antigravity 2.39.0 Closure-IIFE bridge: exports closure bindings, resolves
       var $G = globalThis.React.forwardRef(({paddingClassName:a,asChild:b}) => ({computedAriaLabel:a,b}));
       var GT = ({onCheckedChange:a}) => ({role:"switch",'aria-describedby':a});
       var DT = ({label:a,rightElement:b,extraContent:c,descriptionId:d}) => [a, b, c, d];
+      var textInput243 = ({label:a,description:b,value:c,onChange:d}) => DT({label:a,rightElement:c,extraContent:d,descriptionId:b});
       var CT = ({children:a}) => ({className:"agy-card bg-transparent rounded-xl border border-border overflow-hidden divide-y divide-border",a});
       var ET = ({headerRight:a,defaultCollapsed:b,forceExpanded:c}) => [a, b, c];
       var ky = ({name:a}) => ({className:'google-symbols',icon:'Icon',a});
@@ -101,7 +102,7 @@ test('Antigravity 2.39.0 Closure-IIFE bridge: exports closure bindings, resolves
 
       // Capture all symbols in a closure so V8 allocates them in the IIFE context (just like main.js components do)
       function __appRoot() {
-        return [M, M_alias, ag, hd, Dc, kS, lS, mS, nS, jS, $G, GT, DT, CT, ET, ky, y2, YG, MK, NK, OK, PK, IM, hid, xsd, VId, m5c, Wu, rz];
+        return [M, M_alias, ag, hd, Dc, kS, lS, mS, nS, jS, $G, GT, DT, textInput243, CT, ET, ky, y2, YG, MK, NK, OK, PK, IM, hid, xsd, VId, m5c, Wu, rz];
       }
       globalThis.createFileRoute = Lwa;
       globalThis.__callInternalHooks = function() {
@@ -166,6 +167,7 @@ test('Antigravity 2.39.0 Closure-IIFE bridge: exports closure bindings, resolves
   assert.equal(resolved.names.menu, 'VId');
   assert.equal(resolved.names.sidebarItems, 'm5c');
   assert.equal(resolved.names.tc, 'hd');
+  assert.equal(resolved.names.UP, 'DT');
 
   // Antigravity 2.41 renamed the memo-wrapped tooltip without changing its props.
   const renamedTooltip = await client.send('Runtime.evaluate', {
