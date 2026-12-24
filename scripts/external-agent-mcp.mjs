@@ -11,6 +11,7 @@ import {
 import {
   createExternalAgentService,
   DEFAULT_WORKER_TIMEOUT_MS,
+  isSameWorkerRun,
   MAX_WORKER_TIMEOUT_MS,
   normalizeConversationId,
   parseExternalTarget,
@@ -404,7 +405,11 @@ function buildStillRunningPayload(sessionId, worker = null, job = null, wakeInfo
 function normalizeDiskSessionResult(sessionId, session = null, worker = null) {
   const turns = Array.isArray(session?.turns) ? session.turns : [];
   const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
-  const status = session?.status || worker?.status || 'completed';
+  const sessionStatus = typeof session?.status === 'string' ? session.status : '';
+  const workerStatus = typeof worker?.status === 'string' ? worker.status : '';
+  const status = (sessionStatus && sessionStatus !== 'running')
+    ? sessionStatus
+    : (workerStatus || sessionStatus || 'completed');
   const ok = status === 'completed';
   const backend = session?.backend
     || worker?.backend
@@ -624,11 +629,12 @@ export function createExternalAgentMcpServer({
     }
   }
 
-  function readDiskDetail(sessionId) {
+  function readDiskDetail(sessionId, worker = null) {
     if (typeof service.getSessionDetail !== 'function') return null;
     try {
       const res = service.getSessionDetail({ sessionId });
-      return res?.ok ? res.session : null;
+      if (!res?.ok || (worker && !isSameWorkerRun(worker, res.session))) return null;
+      return res.session;
     } catch {
       return null;
     }
@@ -677,7 +683,7 @@ export function createExternalAgentMcpServer({
         role: live.role || member.role || 'External Worker'
       };
     }
-    const disk = readDiskDetail(sid);
+    const disk = readDiskDetail(sid, live);
     if (live || disk) {
       const status = live?.status || disk?.status || 'completed';
       return {
@@ -823,7 +829,28 @@ export function createExternalAgentMcpServer({
     };
   }
 
-  async function waitOnBackgroundJob(job, { waitMs, signal, onProgress, waitOnly = false, notifyOnComplete, batchId = '' }) {
+  // Finds an armed batch that will wake the waiting conversation. A wake meant only for this worker
+  // moves to the conversation now waiting on it. A group batch stays with the conversation that made it.
+  function claimArmedBatch({ sessionId, runId, owner }) {
+    const armed = listArmedBatchesForSession({ dataDir, sessionId, runId });
+    const ownerId = owner?.verified && owner.source === 'pre-tool-hook' ? owner.conversationId : '';
+    if (!ownerId) return armed[0] || null;
+    const own = armed.find(batch => batch.ownerConversationId === ownerId);
+    if (own) return own;
+    const single = armed.find(batch => batch.autoSingleWorker === true);
+    if (!single) return null;
+    return createOrUpdateBatch({
+      dataDir,
+      batchId: single.batchId,
+      until: single.until,
+      ownerConversationId: ownerId,
+      ownerVerified: true,
+      autoSingleWorker: true,
+      now
+    });
+  }
+
+  async function waitOnBackgroundJob(job, { waitMs, signal, onProgress, waitOnly = false, notifyOnComplete, batchId = '', wakeOwner = null }) {
     job.activeWaiters += 1;
     let settledResult = null;
     let didSettle = false;
@@ -875,25 +902,25 @@ export function createExternalAgentMcpServer({
     const requestedBatchId = normalizeBatchId(batchId);
 
     let wakeInfo = null;
+    let ownBatchId = job.batchId || '';
     if (waitOnly && !requestedBatchId && effectiveNotify) {
-      const existingArmed = listArmedBatchesForSession({
-        dataDir,
-        sessionId: job.sessionId,
-        runId: job.runId
-      });
-      if (existingArmed.length > 0) {
+      const armed = claimArmedBatch({ sessionId: job.sessionId, runId: job.runId, owner: wakeOwner });
+      if (armed) {
         wakeInfo = {
-          batchId: existingArmed[0].batchId,
+          batchId: armed.batchId,
           wakeArmed: true,
           wakeMode: 'push',
           wakeFallbackReason: ''
         };
+      } else if (listArmedBatchesForSession({ dataDir, sessionId: job.sessionId, runId: job.runId }).length) {
+        // Another conversation's group is armed for this worker, so this one needs its own batch.
+        ownBatchId = '';
       }
     }
 
     if (!wakeInfo) {
-      const targetBatchId = requestedBatchId || job.batchId || '';
-      const isExplicitBatch = Boolean(requestedBatchId || (job.batchId && !job.autoSingleBatch));
+      const targetBatchId = requestedBatchId || ownBatchId;
+      const isExplicitBatch = Boolean(requestedBatchId || (ownBatchId && !job.autoSingleBatch));
       wakeInfo = await resolveWakePlan({
         batchId: targetBatchId,
         members: [{
@@ -942,7 +969,7 @@ export function createExternalAgentMcpServer({
 
       latestWorker = statusRes.worker;
       if (latestWorker?.status !== 'running') {
-        const diskDetail = readDiskDetail(sessionId);
+        const diskDetail = readDiskDetail(sessionId, latestWorker);
         try { markBatchAcked({ dataDir, sessionId, runId: diskDetail?.runId || latestWorker?.runId || '', now }); } catch {}
         return normalizeDiskSessionResult(sessionId, diskDetail, latestWorker);
       }
@@ -965,20 +992,16 @@ export function createExternalAgentMcpServer({
       ? service.getWorkerStatus({ sessionId })
       : null;
     if (finalStatus?.found && finalStatus.worker?.status !== 'running') {
-      const diskDetail = readDiskDetail(sessionId);
+      const diskDetail = readDiskDetail(sessionId, finalStatus.worker);
       try { markBatchAcked({ dataDir, sessionId, runId: diskDetail?.runId || finalStatus.worker?.runId || '', now }); } catch {}
       return normalizeDiskSessionResult(sessionId, diskDetail, finalStatus.worker);
     }
 
     const finalWorker = finalStatus?.found ? finalStatus.worker : latestWorker;
-    const existingArmed = listArmedBatchesForSession({
-      dataDir,
-      sessionId,
-      runId: finalWorker?.runId || ''
-    });
-    const wakeInfo = existingArmed.length > 0
+    const armed = claimArmedBatch({ sessionId, runId: finalWorker?.runId || '', owner: wakeOwner });
+    const wakeInfo = armed
       ? {
-          batchId: existingArmed[0].batchId,
+          batchId: armed.batchId,
           wakeArmed: true,
           wakeMode: 'push',
           wakeFallbackReason: ''
@@ -1015,7 +1038,7 @@ export function createExternalAgentMcpServer({
       }
 
       const live = readLiveWorker(sid);
-      const disk = live?.status === 'running' ? null : readDiskDetail(sid);
+      const disk = live?.status === 'running' ? null : readDiskDetail(sid, live);
       if (!live && !disk) {
         missing.push({
           sessionId: sid,
@@ -1061,7 +1084,7 @@ export function createExternalAgentMcpServer({
         trackedJobs.push(job);
       } else if (!job) {
         const live = readLiveWorker(m.sessionId);
-        const disk = live?.status === 'running' ? null : readDiskDetail(m.sessionId);
+        const disk = live?.status === 'running' ? null : readDiskDetail(m.sessionId, live);
         if ((live?.status || disk?.status) === 'running') {
           hasDiskPending = true;
         }
@@ -1340,7 +1363,8 @@ export function createExternalAgentMcpServer({
 
       const existingJob = backgroundJobs.get(cleanSessionId);
       if (existingJob) {
-        if (waitOwner.verified && !existingJob.ownerVerified) {
+        // The last conversation to wait on the worker is the one to wake.
+        if (waitOwner.verified && (!existingJob.ownerVerified || waitOwner.source === 'pre-tool-hook')) {
           existingJob.ownerVerified = true;
           existingJob.verifiedOwnerId = waitOwner.conversationId;
           existingJob.ownerSource = waitOwner.source;
@@ -1351,7 +1375,8 @@ export function createExternalAgentMcpServer({
           onProgress,
           waitOnly: true,
           notifyOnComplete: hasNotifyArg ? notifyOnComplete : undefined,
-          batchId: requestedBatchId
+          batchId: requestedBatchId,
+          wakeOwner: waitOwner
         });
       }
 
@@ -1359,7 +1384,7 @@ export function createExternalAgentMcpServer({
         ? service.getWorkerStatus({ sessionId: cleanSessionId })
         : null;
       const worker = statusRes?.found ? statusRes.worker : null;
-      const diskDetail = worker?.status === 'running' ? null : readDiskDetail(cleanSessionId);
+      const diskDetail = worker?.status === 'running' ? null : readDiskDetail(cleanSessionId, worker);
 
       if (!statusRes?.found && !diskDetail) {
         return {
@@ -1383,14 +1408,10 @@ export function createExternalAgentMcpServer({
         return normalizeDiskSessionResult(cleanSessionId, diskDetail, worker);
       }
       if (waitMs === 0) {
-        const existingArmed = listArmedBatchesForSession({
-          dataDir,
-          sessionId: cleanSessionId,
-          runId: (worker || diskDetail)?.runId || ''
-        });
-        const wakeInfo = existingArmed.length > 0
+        const armed = claimArmedBatch({ sessionId: cleanSessionId, runId: (worker || diskDetail)?.runId || '', owner: waitOwner });
+        const wakeInfo = armed
           ? {
-              batchId: existingArmed[0].batchId,
+              batchId: armed.batchId,
               wakeArmed: true,
               wakeMode: 'push',
               wakeFallbackReason: ''
